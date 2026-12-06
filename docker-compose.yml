@@ -1,0 +1,25 @@
+# LOCAL DEVELOPMENT ONLY.
+#
+# AWS-INTEGRATION [1: Amazon RDS for PostgreSQL]
+# In the cloud deployment this container is replaced by an RDS PostgreSQL 16
+# instance. Nothing in the application changes except DATABASE_URL / DB_SSL
+# (see src/config.js and src/db.js). Do not run this file on AWS.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library_dev
+      POSTGRES_DB: ashoka_library
+    ports:
+      - "127.0.0.1:5455:5432"
+    volumes:
+      - ashoka_library_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U library -d ashoka_library"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  ashoka_library_pg:

@@ -1,0 +1,10 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-unconfirmed-cover-uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "pending/" },
+      "Expiration": { "Days": 1 }
+    }
+  ]
+}
