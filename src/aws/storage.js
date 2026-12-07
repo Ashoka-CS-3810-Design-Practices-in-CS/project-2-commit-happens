@@ -8,7 +8,7 @@
 //
 // Key layout (identical in both drivers):
 //   pending/<editionId>/<uuid>        a librarian's upload, not yet confirmed
-//   covers/<editionId>/<uuid>.<ext>   the confirmed cover, referenced by edition.cover_key
+//   covers/<editionId>/<uuid>.<ext>   the confirmed cover, referenced by a cover_image row (A5 S7)
 
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -68,6 +68,13 @@ function s3Driver() {
         if (err?.name === 'NoSuchKey' || err?.$metadata?.httpStatusCode === 404) return null;
         throw err;
       }
+    },
+
+    // Whole object (covers are at most 2 MB), for the SHA-256 kept in cover_image.
+    async read(key) {
+      const { s3, client } = await sdk();
+      const out = await client.send(new s3.GetObjectCommand({ Bucket: Bucket(), Key: key }));
+      return Buffer.from(await out.Body.transformToByteArray());
     },
 
     async copy(fromKey, toKey, contentType) {
@@ -140,6 +147,10 @@ function localDriver() {
         if (err.code === 'ENOENT') return null;
         throw err;
       }
+    },
+
+    async read(key) {
+      return fs.readFile(fileFor(key));
     },
 
     async copy(fromKey, toKey) {

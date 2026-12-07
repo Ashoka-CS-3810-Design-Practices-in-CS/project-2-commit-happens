@@ -3,14 +3,15 @@
 //
 // Role matrix (FR1). "member" = any signed-in, active account.
 //   catalogue search, book pages, holds, wishlist, profile,
-//   reading lists, recommendations, analytics, notifications     member
+//   reading lists, list discussion, reviews, recommendations,
+//   analytics, notifications                                     member
 //   catalogue management, covers, checkout, return, overdue      librarian
 //   accounts and roles, list reassignment                        admin
 
 import crypto from 'node:crypto';
 import express from 'express';
 import { config } from './config.js';
-import { clearSessionCookie, requireAuth, requireRole, setSessionCookie } from './auth.js';
+import { clearSessionCookie, destroySession, requireAuth, requireRole, setSessionCookie } from './auth.js';
 import { cleanString, forbidden, notFound, pageParams, toId } from './http.js';
 import * as catalogue from './services/catalogue.js';
 import * as circulation from './services/circulation.js';
@@ -18,6 +19,8 @@ import * as holds from './services/holds.js';
 import * as lists from './services/lists.js';
 import * as notifications from './services/notifications.js';
 import * as profile from './services/profile.js';
+import * as reviews from './services/reviews.js';
+import { enrichEdition } from './services/enrich.js';
 import * as users from './services/users.js';
 import { recommend } from './services/recommendations.js';
 import { runJobs } from './jobs/index.js';
@@ -29,17 +32,18 @@ const admin = requireRole('admin');
 // --------------------------------------------------------------------- auth
 api.post('/auth/register', async (req, res) => {
   const user = await users.register(req.body ?? {});
-  setSessionCookie(res, user.id);
+  await setSessionCookie(res, user.id);
   res.status(201).json({ user });
 });
 
 api.post('/auth/login', async (req, res) => {
   const user = await users.login(req.body ?? {});
-  setSessionCookie(res, user.id);
+  await setSessionCookie(res, user.id);
   res.json({ user });
 });
 
-api.post('/auth/logout', (_req, res) => {
+api.post('/auth/logout', async (req, res) => {
+  await destroySession(req);
   clearSessionCookie(res);
   res.json({ ok: true });
 });
@@ -74,8 +78,17 @@ api.delete('/editions/:id', librarian, async (req, res) => res.json(await catalo
 api.post('/editions/:id/copies', librarian, async (req, res) => res.status(201).json(await catalogue.addCopy(req.user, toId(req.params.id), req.body ?? {})));
 api.delete('/copies/:id', librarian, async (req, res) => res.json(await catalogue.removeCopy(req.user, toId(req.params.id))));
 
+// Fill empty year / publisher / description / authors from Google Books (by ISBN).
+api.post('/editions/:id/enrich', librarian, async (req, res) => res.json(await enrichEdition(req.user, toId(req.params.id))));
 api.post('/editions/:id/cover/upload-url', librarian, async (req, res) => res.json(await catalogue.createCoverUpload(toId(req.params.id), req.body ?? {})));
 api.post('/editions/:id/cover/confirm', librarian, async (req, res) => res.json(await catalogue.confirmCoverUpload(req.user, toId(req.params.id), req.body ?? {})));
+
+// ------------------------------------------------------------------ reviews
+// A5 FR14 / ER10: one review per reader per book, rating 1..5 checked on the server.
+api.get('/books/:id/reviews', requireAuth, async (req, res) => res.json(await reviews.listReviews(req.user, toId(req.params.id), { cursor: req.query.cursor, limit: req.query.limit })));
+api.post('/books/:id/reviews', requireAuth, async (req, res) => res.status(201).json(await reviews.createReview(req.user, toId(req.params.id), req.body ?? {})));
+api.patch('/reviews/:id', requireAuth, async (req, res) => res.json(await reviews.updateReview(req.user, toId(req.params.id), req.body ?? {})));
+api.delete('/reviews/:id', requireAuth, async (req, res) => res.json(await reviews.deleteReview(req.user, toId(req.params.id))));
 
 // -------------------------------------------------------------------- holds
 api.post('/editions/:id/holds', requireAuth, async (req, res) => res.status(201).json(await holds.placeHold(req.user.id, toId(req.params.id))));
@@ -94,8 +107,6 @@ api.post('/loans/return', librarian, async (req, res) => res.json(await circulat
 api.get('/loans/overdue', librarian, async (req, res) => res.json({ items: await circulation.listOverdue(pageParams(req.query)) }));
 api.get('/loans/open', librarian, async (req, res) => res.json({ items: await circulation.listOpenLoans(pageParams(req.query)) }));
 api.get('/borrowers', librarian, async (req, res) => res.json({ items: await users.findBorrowers(req.query.q) }));
-// The borrower (or a librarian) may renew; the service checks which.
-api.post('/loans/:id/renew', requireAuth, async (req, res) => res.json(await circulation.renewLoan({ actor: req.user, loanId: toId(req.params.id) })));
 
 // ------------------------------------------------------------ reading lists
 api.get('/lists', requireAuth, async (req, res) => {
@@ -108,10 +119,15 @@ api.get('/lists/:id', requireAuth, async (req, res) => res.json(await lists.getL
 api.patch('/lists/:id', requireAuth, async (req, res) => res.json(await lists.updateList(req.user, toId(req.params.id), req.body ?? {})));
 api.delete('/lists/:id', requireAuth, async (req, res) => res.json(await lists.deleteList(req.user, toId(req.params.id))));
 api.post('/lists/:id/entries', requireAuth, async (req, res) => res.status(201).json(await lists.addEntry(req.user, toId(req.params.id), req.body ?? {})));
+api.patch('/lists/:id/entries/:bookId', requireAuth, async (req, res) => res.json(await lists.updateEntry(req.user, toId(req.params.id), toId(req.params.bookId, 'bookId'), req.body ?? {})));
 api.put('/lists/:id/entries/order', requireAuth, async (req, res) => res.json(await lists.reorderEntries(req.user, toId(req.params.id), req.body ?? {})));
 api.delete('/lists/:id/entries/:bookId', requireAuth, async (req, res) => res.json(await lists.removeEntry(req.user, toId(req.params.id), toId(req.params.bookId, 'bookId'))));
 api.post('/lists/:id/contributors', requireAuth, async (req, res) => res.json(await lists.setContributors(req.user, toId(req.params.id), req.body ?? {})));
 api.delete('/lists/:id/contributors/:userId', requireAuth, async (req, res) => res.json(await lists.removeContributor(req.user, toId(req.params.id), toId(req.params.userId, 'userId'))));
+// Discussion room on public lists (regulated or absent on course lists).
+api.get('/lists/:id/messages', requireAuth, async (req, res) => res.json(await lists.listMessages(req.user, toId(req.params.id), { before: req.query.before, limit: req.query.limit })));
+api.post('/lists/:id/messages', requireAuth, async (req, res) => res.status(201).json(await lists.postMessage(req.user, toId(req.params.id), req.body ?? {})));
+api.post('/lists/:id/messages/:messageId/:action', requireAuth, async (req, res) => res.json(await lists.moderateMessage(req.user, toId(req.params.id), toId(req.params.messageId, 'messageId'), req.params.action)));
 api.put('/lists/:id/bookmark', requireAuth, async (req, res) => res.json(await lists.setBookmark(req.user, toId(req.params.id), true)));
 api.delete('/lists/:id/bookmark', requireAuth, async (req, res) => res.json(await lists.setBookmark(req.user, toId(req.params.id), false)));
 

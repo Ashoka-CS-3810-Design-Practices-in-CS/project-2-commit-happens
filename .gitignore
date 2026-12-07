@@ -4,3 +4,10 @@ var/
 node_modules
 .env
 var/
+
+# Never commit private keys (an SSH key once sat in the working tree).
+*_key
+*_key.pub
+*.pem
+id_rsa*
+id_ed25519*

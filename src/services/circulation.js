@@ -1,4 +1,5 @@
-// In-person borrowing (FR4, FR5, Workflow 2). Librarian-only except renew.
+// In-person borrowing (FR4, FR5, Workflow 2). Librarian-only.
+// Loan renewal is not part of version 1 (A5 S2).
 
 import { config } from '../config.js';
 import { query, withTx } from '../db.js';
@@ -94,41 +95,8 @@ export async function returnCopy({ barcode }) {
   });
 }
 
-// One renewal, and only while nobody is waiting (assumption 2).
-export async function renewLoan({ actor, loanId }) {
-  const found = (await query(
-    `SELECT l.id, l.user_id, c.edition_id FROM loan l JOIN copy c ON c.id = l.copy_id WHERE l.id = $1`,
-    [loanId],
-  )).rows[0];
-  if (!found || (found.user_id !== actor.id && actor.role !== 'librarian')) throw notFound('That loan does not exist.');
-
-  return withTx(async (client) => {
-    const edition = await lockEdition(client, found.edition_id);
-    const loan = (await client.query(
-      `SELECT l.id, l.returned_at, l.renewed_count, u.role
-         FROM loan l JOIN users u ON u.id = l.user_id WHERE l.id = $1 FOR UPDATE OF l`,
-      [loanId],
-    )).rows[0];
-    if (loan.returned_at) throw conflict('loan_closed', 'This loan has already been returned.');
-    if (loan.renewed_count >= config.maxRenewals) throw conflict('renewal_limit', 'This loan has already been renewed once.');
-    const waiting = (await client.query(
-      `SELECT 1 FROM hold WHERE edition_id = $1 AND status = 'WAITING' LIMIT 1`,
-      [edition.id],
-    )).rowCount;
-    if (waiting) throw conflict('others_waiting', 'Another reader is waiting for this book, so it cannot be renewed.');
-
-    const policy = (await client.query('SELECT loan_days FROM loan_policy WHERE role = $1', [loan.role])).rows[0];
-    const { rows } = await client.query(
-      `UPDATE loan SET due_at = due_at + make_interval(days => $2), renewed_count = renewed_count + 1
-        WHERE id = $1 RETURNING id, due_at, renewed_count`,
-      [loanId, policy?.loan_days ?? config.defaultLoanDays],
-    );
-    return rows[0];
-  });
-}
-
 const LOAN_ROW_SQL = `
-  SELECT l.id, l.borrowed_at, l.due_at, l.returned_at, l.renewed_count,
+  SELECT l.id, l.borrowed_at, l.due_at, l.returned_at,
          c.barcode, e.id AS edition_id, b.id AS book_id, b.title,
          u.id AS user_id, u.name AS borrower_name, u.email AS borrower_email,
          -- Overdue is computed from dates on every read, never stored (FR5).

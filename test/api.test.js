@@ -1,6 +1,7 @@
 // FR1 role matrix, accounts, privacy (FR11, FR13), cover upload (ER6) and jobs, over HTTP.
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 import { closePool, mkBook, mkUser, PASSWORD, query, setupDatabase, startServer } from './helpers.js';
@@ -68,7 +69,7 @@ test('role matrix: every protected endpoint allows exactly the intended roles', 
 test('registration: Ashoka emails only, field-specific errors, always a student (ER1)', async () => {
   const c = server.client();
   const bad = await c.post('/api/auth/register', { email: 'someone@gmail.com', password: 'short', name: '' });
-  assert.equal(bad.status, 400);
+  assert.equal(bad.status, 422);
   assert.deepEqual(Object.keys(bad.body.error.fields).sort(), ['email', 'name', 'password']);
 
   const ok = await c.post('/api/auth/register', { email: 'New.Student@Ashoka.edu.in', password: 'a-long-password', name: 'New Student', role: 'admin' });
@@ -96,6 +97,23 @@ test('a forged or tampered session cookie is ignored', async () => {
   const forged = Buffer.from(JSON.stringify({ uid: users.admin.id, exp: Date.now() + 3600_000 })).toString('base64url');
   const res = await fetch(`${server.base}/api/admin/users`, { headers: { cookie: `sid=${forged}.AAAA` } });
   assert.equal(res.status, 401);
+});
+
+test('sessions are opaque, stored only as a hash, and end on sign-out (A5 S8)', async () => {
+  const login = await fetch(`${server.base}/api/auth/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-requested-with': 't' },
+    body: JSON.stringify({ email: users.staff.email, password: PASSWORD }),
+  });
+  const token = login.headers.get('set-cookie').split(';')[0].slice('sid='.length);
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/, '32 random bytes, no payload or signature inside the cookie');
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  assert.equal((await query('SELECT user_id FROM app_session WHERE token_hash = $1', [hash])).rows[0].user_id, users.staff.id);
+  assert.equal((await query('SELECT count(*) AS n FROM app_session WHERE token_hash = $1', [token])).rows[0].n, 0, 'raw token never stored');
+
+  const headers = { cookie: `sid=${token}`, 'x-requested-with': 't' };
+  assert.equal((await fetch(`${server.base}/api/profile`, { headers })).status, 200);
+  assert.equal((await fetch(`${server.base}/api/auth/logout`, { method: 'POST', headers })).status, 200);
+  assert.equal((await fetch(`${server.base}/api/profile`, { headers })).status, 401, 'a copied cookie stops working after sign-out');
 });
 
 test('state-changing requests without the X-Requested-With header are refused (CSRF)', async () => {
@@ -173,8 +191,8 @@ test('analytics are aggregate only and trends need at least three borrowers', as
 
 test('cover upload: signed URL, direct upload, confirm; bad files leave the placeholder (ER6)', async () => {
   const base = `/api/editions/${book.editionId}/cover`;
-  assert.equal((await as.librarian.post(`${base}/upload-url`, { content_type: 'image/gif', size: 100 })).status, 400);
-  assert.equal((await as.librarian.post(`${base}/upload-url`, { content_type: 'image/png', size: 3 * 1024 * 1024 })).status, 400);
+  assert.equal((await as.librarian.post(`${base}/upload-url`, { content_type: 'image/gif', size: 100 })).status, 422);
+  assert.equal((await as.librarian.post(`${base}/upload-url`, { content_type: 'image/png', size: 3 * 1024 * 1024 })).status, 422);
 
   // A real 1x1 PNG.
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
@@ -191,22 +209,26 @@ test('cover upload: signed URL, direct upload, confirm; bad files leave the plac
 
   // A different edition cannot claim this upload.
   const other = await mkBook(users.librarian);
-  assert.equal((await as.librarian.post(`/api/editions/${other.editionId}/cover/confirm`, { pending_key: ticket.pending_key })).status, 400);
+  assert.equal((await as.librarian.post(`/api/editions/${other.editionId}/cover/confirm`, { pending_key: ticket.pending_key })).status, 422);
 
   const confirmed = await as.librarian.post(`${base}/confirm`, { pending_key: ticket.pending_key });
   assert.equal(confirmed.status, 200);
   const served = await fetch(server.base + confirmed.body.cover_url);
   assert.equal(served.status, 200);
   assert.deepEqual(Buffer.from(await served.arrayBuffer()), png);
-  const row = (await query('SELECT cover_key, cover_type, cover_size FROM edition WHERE id = $1', [book.editionId])).rows[0];
+  // A5 S7: the metadata lives in cover_image, referenced by the edition.
+  const coverRow = `SELECT ci.object_key AS cover_key, ci.content_type, ci.size_bytes, ci.content_sha256, ci.uploaded_by
+                      FROM edition e JOIN cover_image ci ON ci.id = e.cover_image_id WHERE e.id = $1`;
+  const row = (await query(coverRow, [book.editionId])).rows[0];
   assert.match(row.cover_key, new RegExp(`^covers/${book.editionId}/.+\\.png$`));
-  assert.deepEqual([row.cover_type, row.cover_size], ['image/png', png.length]);
+  assert.deepEqual([row.content_type, row.size_bytes, row.uploaded_by], ['image/png', png.length, users.librarian.id]);
+  assert.equal(row.content_sha256, crypto.createHash('sha256').update(png).digest('hex'));
 
   // Something that is not an image, declared as PNG: rejected, existing cover untouched.
   const fake = (await as.librarian.post(`${base}/upload-url`, { content_type: 'image/png', size: 20 })).body;
   await fetch(server.base + fake.upload.url, { method: 'PUT', body: Buffer.from('<script>alert(1)</script>') });
-  assert.equal((await as.librarian.post(`${base}/confirm`, { pending_key: fake.pending_key })).status, 400);
-  assert.equal((await query('SELECT cover_key FROM edition WHERE id = $1', [book.editionId])).rows[0].cover_key, row.cover_key);
+  assert.equal((await as.librarian.post(`${base}/confirm`, { pending_key: fake.pending_key })).status, 422);
+  assert.equal((await query(coverRow, [book.editionId])).rows[0].cover_key, row.cover_key);
 });
 
 test('the jobs endpoint needs the shared token and expires overdue pickups', async () => {

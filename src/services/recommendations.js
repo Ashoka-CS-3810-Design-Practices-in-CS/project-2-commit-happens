@@ -187,7 +187,7 @@ export async function recommend(userId, k = 10) {
     `SELECT b.id, b.title,
             (SELECT COALESCE(json_agg(a.name ORDER BY ba.position), '[]'::json)
                FROM book_author ba JOIN author a ON a.id = ba.author_id WHERE ba.book_id = b.id) AS authors,
-            (SELECT e.cover_key FROM edition e WHERE e.book_id = b.id AND e.removed_at IS NULL AND e.cover_key IS NOT NULL ORDER BY e.id LIMIT 1) AS cover_key
+            (SELECT ci.object_key FROM edition e JOIN cover_image ci ON ci.id = e.cover_image_id WHERE e.book_id = b.id AND e.removed_at IS NULL ORDER BY e.id LIMIT 1) AS cover_key
        FROM book b WHERE b.id = ANY($1)`,
     [ranked.map((r) => r.bookId)],
   )).rows.map((r) => [r.id, r]));

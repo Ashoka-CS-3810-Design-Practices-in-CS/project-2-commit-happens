@@ -102,14 +102,14 @@ test('browse endpoints never leak lists the caller cannot see', async () => {
 
 test('validation: empty title, duplicate books, unknown invitee, course codes (ER5)', async () => {
   assert.equal((await as.owner.post('/api/lists', { title: '   ' })).body.error.fields.title, 'Title is required.');
-  assert.equal((await as.owner.post('/api/lists', { title: 'Dup', books: [books[0].bookId, books[0].bookId] })).status, 400);
+  assert.equal((await as.owner.post('/api/lists', { title: 'Dup', books: [books[0].bookId, books[0].bookId] })).status, 422);
 
   const id = await mkList('shared');
   assert.equal((await as.owner.post(`/api/lists/${id}/entries`, { book_id: books[0].bookId })).body.error.code, 'duplicate_entry');
 
   const before = (await as.owner.get(`/api/lists/${id}`)).body.contributors.length;
   const invite = await as.owner.post(`/api/lists/${id}/contributors`, { invites: [{ email: people.stranger.email }, { email: 'ghost@ashoka.edu.in' }] });
-  assert.equal(invite.status, 400);
+  assert.equal(invite.status, 422);
   assert.match(invite.body.error.message, /ghost@ashoka\.edu\.in/);
   assert.equal((await as.owner.get(`/api/lists/${id}`)).body.contributors.length, before, 'a rejected invite adds nobody');
 

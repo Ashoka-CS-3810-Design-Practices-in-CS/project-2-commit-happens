@@ -70,8 +70,8 @@ test('results carry authors and live copy counts', async () => {
 });
 
 test('invalid year ranges are rejected', async () => {
-  await assert.rejects(catalogue.searchCatalogue({ yearFrom: 2010, yearTo: 2000 }), { status: 400 });
-  await assert.rejects(catalogue.searchCatalogue({ yearFrom: 'abc' }), { status: 400 });
+  await assert.rejects(catalogue.searchCatalogue({ yearFrom: 2010, yearTo: 2000 }), { status: 422 });
+  await assert.rejects(catalogue.searchCatalogue({ yearFrom: 'abc' }), { status: 422 });
 });
 
 test('keyset pagination visits every edition once, even when rows are added mid-way', async () => {
@@ -88,7 +88,7 @@ test('keyset pagination visits every edition once, even when rows are added mid-
   } while (cursor);
   assert.equal(new Set(seen).size, seen.length, 'no edition repeated');
   assert.deepEqual([...seen].sort((a, b) => a - b), all, 'no edition skipped');
-  await assert.rejects(catalogue.searchCatalogue({ cursor: 'not-a-cursor' }), { status: 400 });
+  await assert.rejects(catalogue.searchCatalogue({ cursor: 'not-a-cursor' }), { status: 422 });
 });
 
 test('ISBNs are normalised to ISBN-13 and check digits are verified', () => {
@@ -96,12 +96,12 @@ test('ISBNs are normalised to ISBN-13 and check digits are verified', () => {
   assert.equal(catalogue.normaliseIsbn('978 0262033848'), '9780262033848');
   assert.equal(catalogue.normaliseIsbn('080442957X'), '9780804429573');
   assert.equal(catalogue.normaliseIsbn(''), null);
-  assert.throws(() => catalogue.normaliseIsbn('9780262033849'), { status: 400 });
-  assert.throws(() => catalogue.normaliseIsbn('12345'), { status: 400 });
+  assert.throws(() => catalogue.normaliseIsbn('9780262033849'), { status: 422 });
+  assert.throws(() => catalogue.normaliseIsbn('12345'), { status: 422 });
 });
 
 test('adding a book: validation, exact duplicate, probable duplicate, forced new (ER4)', async () => {
-  await assert.rejects(catalogue.createBook(librarian, { title: '', authors: [] }), (err) => err.status === 400
+  await assert.rejects(catalogue.createBook(librarian, { title: '', authors: [] }), (err) => err.status === 422
     && ['title', 'authors', 'pub_year', 'isbn'].every((f) => f in err.extra.fields));
 
   const input = { title: 'Compilers: Principles and Techniques', authors: ['Alfred Aho'], isbn: '9780321486813', pub_year: 2006, copies: 2 };

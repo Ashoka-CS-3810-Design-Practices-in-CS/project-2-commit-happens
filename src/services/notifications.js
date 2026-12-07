@@ -38,9 +38,9 @@ export async function deliverPendingEmails({ batch = 50 } = {}) {
   const claimed = await query(
     `UPDATE notification n SET attempts = attempts + 1
       WHERE n.id IN (SELECT id FROM notification
-                      WHERE sent_at IS NULL AND attempts < $1
-                      ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
-      RETURNING n.id, n.title, n.body, (SELECT email FROM users u WHERE u.id = n.user_id) AS email`,
+                      WHERE sent_at IS NULL AND attempts < $1 AND next_attempt_at <= now()
+                      ORDER BY next_attempt_at, id LIMIT $2 FOR UPDATE SKIP LOCKED)
+      RETURNING n.id, n.attempts, n.title, n.body, (SELECT email FROM users u WHERE u.id = n.user_id) AS email`,
     [config.maxEmailAttempts, batch],
   );
   let sent = 0;
@@ -48,12 +48,18 @@ export async function deliverPendingEmails({ batch = 50 } = {}) {
   for (const n of claimed.rows) {
     try {
       // AWS-INTEGRATION [5: Amazon SES] the only place email leaves the system.
-      await mailer().send({ to: n.email, subject: n.title, text: n.body });
+      // The notification id is in the text, so a rare duplicate (worker crash
+      // after sending, before sent_at) is recognisable (A5 section 13, obs. 1).
+      await mailer().send({ to: n.email, subject: n.title, text: `${n.body}\n\n— Ashoka CatalogIQ (ref. N${n.id})` });
       await query('UPDATE notification SET sent_at = now(), last_error = NULL WHERE id = $1', [n.id]);
       sent += 1;
     } catch (err) {
       // ER8: the reservation stands and the READY status stays visible in-app.
-      await query('UPDATE notification SET last_error = $2 WHERE id = $1', [n.id, String(err?.message || err).slice(0, 500)]);
+      // Exponential back-off: 2, 4, 8, 16 ... minutes until maxEmailAttempts.
+      await query(
+        `UPDATE notification SET last_error = $2, next_attempt_at = now() + make_interval(mins => power(2, $3)::int) WHERE id = $1`,
+        [n.id, String(err?.message || err).slice(0, 500), n.attempts],
+      );
       log('warn', 'email delivery failed', { notification: n.id, err: err?.message });
       failed += 1;
     }

@@ -1,8 +1,11 @@
-# Ashoka Library: how everything works
+# Ashoka CatalogIQ: how everything works
 
-Project 4 of the brief (Library Management and Book Discovery System), built to the
-scope in Assignment 4 (A4) by Commit Happens. This file explains how to run it, how each
-part works, where AWS has to be added, and what has and has not been verified.
+**Ashoka CatalogIQ** is Ashoka's Library Management and Book Discovery System: Project 4 of
+the brief, built by Commit Happens to the scope of Assignment 4 (A4) and the technical
+design of Assignment 5 (A5). Its catalogue is the library's own Computer Science holdings
+register (`data/comp-sc-books.xlsx`). This file explains how to run it, how each part
+works, what changed for A5, where AWS has to be added, and what has and has not been
+verified.
 
 Contents
 
@@ -15,6 +18,8 @@ Contents
 7. [API reference](#7-api-reference)
 8. [Tests and what they prove](#8-tests-and-what-they-prove)
 9. [Differences from A4, and what is not done](#9-differences-from-a4-and-what-is-not-done)
+10. [Assignment 5 changes, and where they are](#10-assignment-5-changes-and-where-they-are)
+11. [Running it on a single Ubuntu VM](#11-running-it-on-a-single-ubuntu-vm)
 
 ---
 
@@ -26,23 +31,27 @@ Needs Node 20.12 or newer and Docker. No AWS account is needed to run locally.
 npm install
 npm run db:up        # local PostgreSQL 16 in Docker, on 127.0.0.1:5455
 npm run migrate      # creates the schema
-npm run seed         # sample users, books, loans, holds, lists
+npm run seed         # the holdings register + sample users, loans, holds, lists, reviews, discussions
 npm start            # http://localhost:3000
-npm test             # 50 tests, uses a separate database (ashoka_library_test)
+npm test             # 78 tests, uses a separate database (ashoka_library_test)
+npm run enrich:google  # optional: covers and missing details from Google Books (needs GOOGLE_BOOKS_API_KEY)
 ```
 
-Sample accounts (all with the password `ashoka-demo-1`):
+Sample accounts (all with the password `20ef347c94d6`):
 
 | Email | Role | Useful for seeing |
 |---|---|---|
 | `aarav@ashoka.edu.in` | student | a loan, a wishlist, interests, editor on a shared course list |
-| `kabir@ashoka.edu.in` | student | an overdue loan, first in a hold queue |
-| `sara@ashoka.edu.in` | student | a hold that is READY for pickup, and its notification |
-| `prof.rao@ashoka.edu.in` | professor | owner of a course list (30-day loans) |
+| `kabir@ashoka.edu.in` | student | an overdue loan, first in the hold queue for *Operating system concepts* |
+| `sara@ashoka.edu.in` | student | a hold that is READY for pickup (*Database systems*), and its notification |
+| `prof.rao@ashoka.edu.in` | professor | owner of two course lists (required/suggested books); moderates the CS-2340 discussion, where one question waits for approval (30-day loans) |
 | `librarian@ashoka.edu.in` | librarian | the Library desk: checkout, return, overdue, catalogue |
 | `admin@ashoka.edu.in` | admin | the Accounts page: roles, deactivation |
 
-`npm run seed -- --reset` wipes everything and seeds again. `npm run db:down` stops the
+`npm run seed -- --reset` wipes everything and seeds again. `npm run import:holdings`
+loads (or re-loads) the holdings register into an existing database without touching
+anything else; copies already present are skipped, so it is safe to run again after the
+register is updated (`npm run import:holdings -- path/to/new.xlsx`). `npm run db:down` stops the
 database container. To change settings, copy `.env.example` to `.env`.
 
 Without AWS, three things run in a local stand-in mode, chosen by environment variables:
@@ -58,8 +67,11 @@ Without AWS, three things run in a local stand-in mode, chosen by environment va
 ## 2. What is in the folder
 
 ```
-ashoka-library/
-  migrations/001_schema.sql   the whole database schema, with constraints and indexes
+ashoka-catalogiq/
+  data/comp-sc-books.xlsx     the library's Computer Science holdings register (850 copies)
+  migrations/001_schema.sql   the A4 database schema, with constraints and indexes
+  migrations/002_a5_changes.sql  A5 changes: sessions, cover_image, reviews, required flag,
+                              discussion rooms, call numbers, email retry schedule
   src/
     server.js                 entry point (npm start)
     app.js                    Express setup: security headers, sessions, API, static client
@@ -69,11 +81,15 @@ ashoka-library/
     db.js                     connection pool and the transaction helper
     http.js                   error types, error-to-response mapping, logging
     migrate.js  seed.js       schema migrations, sample data
+    import/
+      xlsx.js                 dependency-free .xlsx reader (zip + XML)
+      holdings.js             holdings register -> book / edition / copy (npm run import:holdings)
     services/                 the library rules (domain layer)
       holds.js                hold queue: place, cancel, promote, expire
-      circulation.js          checkout, return, renew, overdue
+      circulation.js          checkout, return, overdue
       catalogue.js            search, add/edit/remove, duplicates, covers, import
-      lists.js                reading lists, sharing, permissions
+      lists.js                reading lists, sharing, permissions, discussion rooms
+      reviews.js              book reviews and ratings (FR14)
       recommendations.js      the recommendation algorithm
       profile.js              reading profile, wishlist, interests, analytics
       notifications.js        in-app notifications and the email worker
@@ -86,7 +102,7 @@ ashoka-library/
       index.js                hold expiry + email retry, and the local timers
       run.js                  one-shot runner for a scheduled task
   public/                     the web client (index.html, app.js, styles.css; no build step)
-  test/                       50 automated tests
+  test/                       78 automated tests
   deploy/                     IAM policy, bucket policy, CORS and lifecycle rules to paste into AWS
   Dockerfile                  the image that runs on AWS
   docker-compose.yml          local PostgreSQL only
@@ -259,14 +275,18 @@ FR and ER numbers refer to A4 sections 4.2 and 5.3.
 - **Login**: a wrong password and an unknown email get the same message, so the form does
   not reveal who is registered. Ten failures per email in 15 minutes locks that email out
   temporarily.
-- **Session**: an HMAC-signed, HttpOnly, SameSite=Lax cookie that contains only the user
-  id and an expiry (12 hours). The user row is read again on every request, which is why
-  a role change or a deactivation takes effect on the very next request.
+- **Session** (A5 S8): an opaque random token (32 bytes) in an HttpOnly, SameSite=Lax
+  cookie. The database keeps only its SHA-256 in `app_session`, with a 12-hour expiry.
+  Signing out deletes the row, so a copied cookie stops working at once. The session and
+  user rows are read on every request, which is why a role change or a deactivation takes
+  effect on the very next request.
 - **Role check**: `requireRole(...)` on each route in `routes.js`. The matrix:
 
 | Area | student, professor, researcher, staff | librarian | admin |
 |---|---|---|---|
-| Search, book pages, holds, wishlist, profile, lists, recommendations, analytics | yes | yes | yes |
+| Search, book pages, holds, wishlist, profile, lists, reviews, list discussions, recommendations, analytics | yes | yes | yes |
+| Remove another reader's review | no | yes | no |
+| Remove any message in a list discussion | list owner only | list owner only | yes |
 | Catalogue management, covers, checkout, return, overdue | no | yes | no |
 | Accounts and roles | no | no | yes |
 
@@ -280,7 +300,7 @@ Three separate things (A4 Q2), and the whole design leans on the split:
 
 - a **book** is the work (title, authors, subjects). Lists, wishlists and recommendations
   point at books.
-- an **edition** is a catalogue entry (ISBN, publisher, year, cover). Search returns
+- an **edition** is a catalogue entry (ISBN, publisher, year, shelf call number, cover). Search returns
   editions and **holds attach to editions**, because a waiting reader accepts any copy.
 - a **copy** is one physical item with a barcode. **Loans attach to copies.**
 
@@ -342,7 +362,7 @@ Copy states: `AVAILABLE -> ON_LOAN -> RESERVED or AVAILABLE`.
   and also "on access": placing a hold, cancelling, checking out, and opening a profile
   all expire stale holds first, so nobody is ever shown a pickup window that has passed.
 
-### 5.5 Checkout, return, renew, overdue (FR4, FR5) — `circulation.js`
+### 5.5 Checkout, return, overdue (FR4, FR5) — `circulation.js`
 
 All librarian-only, by barcode, for in-person borrowing.
 
@@ -356,14 +376,16 @@ All librarian-only, by barcode, for in-person borrowing.
   wrong, the unique index "one open loan per copy" would still refuse the second insert.
 - **Return**: closes the loan and calls `promoteNext`. The desk screen tells the librarian
   either "available again" or "keep at the desk, reserved for X until ...".
-- **Renew**: the borrower (from their profile) or a librarian; once only; refused while
-  anyone is waiting for that edition.
+- **Renewal is not in version 1** (A5 S2): no FR covers it and it interacts with the queue
+  rules. The endpoint and the `renewed_count` column were removed.
 - **Overdue** is never stored. It is `returned_at IS NULL AND due_at < now()`, computed in
   the query, so it cannot be out of date.
 
 ### 5.6 Catalogue management (FR3) — `catalogue.js`
 
-- **Add**: title, at least one author, a year, and an ISBN or a publisher are required.
+- **Add**: title, at least one author, a year (or a shelf call number), and an ISBN, a
+  publisher or a call number are required. The holdings register has no publication
+  years, so a shelved holding with a call number counts as complete.
   ISBN-10 and ISBN-13 are accepted, the check digit is verified, and everything is stored
   as ISBN-13.
 - **Duplicates, in tiers**: an exact ISBN match is blocked and points to the existing
@@ -382,7 +404,9 @@ All librarian-only, by barcode, for in-person borrowing.
 
 ### 5.7 Cover images (A4 Q12) — `catalogue.js` + `src/aws/storage.js`
 
-The database stores what the image is and where it is (`cover_key`, type, size, source).
+The database stores what the image is and where it is in a `cover_image` row (A5 S7:
+object key, type, size, SHA-256, source, licence, uploader), referenced by
+`edition.cover_image_id`.
 Object storage holds the bytes. Upload is three steps, and the image never passes through
 the application server:
 
@@ -391,7 +415,8 @@ the application server:
 2. The browser sends the file straight to storage with that URL (S3 on AWS).
 3. The browser asks the server to confirm. The server reads the real size and the first
    bytes of the stored object, checks it truly is a JPEG or PNG, copies it to
-   `covers/<edition>/<uuid>.<ext>`, and only then writes `cover_key` and the audit row.
+   `covers/<edition>/<uuid>.<ext>`, hashes it, and only then writes the `cover_image` row,
+   the edition pointer and the audit row in one transaction.
 
 Object first, database reference last: if anything fails in between, the worst outcome is
 an unused object (removed by the lifecycle rule), never a catalogue row pointing at
@@ -419,6 +444,10 @@ viewers.
   rejected, so the owner never wrongly believes someone was added. Invited people get a
   notification.
 - **Course codes** can only be set by professors.
+- **Required or suggested** (A5 S9): owners and editors can mark each entry required; course
+  lists show "Required" / "Suggested" badges and a required count.
+- **Sorting** (A5 6.4): by recency, bookmarks, title or course code.
+- **Discussion room**: see 5.15.
 - **Live availability**: each entry shows "x of y editions available" and how many readers
   are waiting, read from the same copy and hold rows as everything else.
 - **History**: every change is appended to `list_activity`.
@@ -461,6 +490,9 @@ Counts only. No query returns a user id or name.
 - **Trends**: distinct borrowers per month and subject for six months. A cell is shown
   only when at least 3 different people contribute to it.
 
+- **Top rated**: average review rating; a book appears once 3 different people have
+  reviewed it.
+
 Computed live on each request.
 
 ### 5.12 Notifications and email (FR8, ER8) — `notifications.js`
@@ -469,7 +501,9 @@ A notification row is written in the same transaction as the event (hold ready, 
 expired, added to a list), so the event cannot happen without it. It is visible in the
 app immediately. A worker later sends it as email; each row is claimed with
 `FOR UPDATE SKIP LOCKED` so several servers never send the same one twice. On failure the
-error is stored and it is retried, up to 5 attempts. An email failure never undoes a
+error is stored and it is retried with exponential back-off (2, 4, 8, 16 minutes:
+`next_attempt_at`), up to 5 attempts. The notification id is in the email text, so a rare
+duplicate (worker crash after sending) is recognisable. An email failure never undoes a
 reservation.
 
 ### 5.13 Error handling
@@ -479,14 +513,91 @@ reservation.
 
 | Status | When |
 |---|---|
-| 400 | invalid input; `fields` maps field names to messages |
+| 400 | the request body is not valid JSON |
+| 422 | invalid input (A5 4.2); `fields` maps field names to messages |
 | 401 | not signed in, or account deactivated |
 | 403 | signed in, but the role or list access does not allow it |
 | 404 | missing, or deliberately hidden (someone else's hold, a list you cannot see) |
-| 409 | a rule refused it: copy not available, already held, hold limit, duplicate ISBN, copies in use |
+| 409 | a rule refused it: copy not available, already held, hold limit, duplicate ISBN, copies in use, duplicate review (ER10) |
+| 429 | too many sign-in attempts, or posting to a discussion too quickly |
 | 503 | the database aborted the transaction (deadlock); nothing was changed, retry |
 
 Refused requests (403 and 404) are logged with the user id and path.
+
+### 5.14 Book reviews (FR14, ER10) — `reviews.js`
+
+- Any reader can rate a book 1 to 5 stars with optional text (up to 2,000 characters).
+  The range is checked by the server (422) and by a CHECK constraint, never only in the
+  browser.
+- One review per reader per book (`UNIQUE (user_id, book_id)`); a second gets 409 "You
+  already reviewed this book. Edit your review instead." with the existing review's id.
+- Only the author edits; the author or a librarian deletes. Anyone else is told the review
+  does not exist.
+- The book page shows the average, a per-star histogram and the newest reviews, keyset-paged
+  on `(created_at, id)`. The average is derived on every read, never stored. Reviews show
+  the reviewer's name, never their email.
+
+### 5.15 Discussion rooms on reading lists — `lists.js`
+
+Each **public** list has a discussion room (polled every 5 seconds while open). Who can
+read the room is exactly who can see the list, through the same `visibleTo()` rule, so
+private and shared lists never have one, and a list made private takes its room with it.
+
+| `chat_mode` | Who may post | What others see |
+|---|---|---|
+| `open` (default for ordinary lists) | anyone who can see the list | messages at once |
+| `moderated` | anyone who can see the list | the owner's messages at once; everyone else's after the owner approves them |
+| `off` | nobody | no room |
+
+**Professors' course lists are regulated.** A list with a course code starts with the room
+`off`; the professor may switch it to `moderated`, but never to `open`. This is enforced by
+the service (422) and by a CHECK constraint (`course_list_chat_regulated`); adding a course
+code to a list whose room was open switches the room off. In a moderated room the author
+sees their own pending message marked "Awaiting approval", the owner sees a count of
+pending messages with Approve / Remove buttons, and nobody else sees it.
+
+Authors can delete their own messages; the list owner and administrators can remove any
+message. Messages are 1 to 1,000 characters, and a reader can post at most 5 messages per
+30 seconds in one room (429 after that).
+
+### 5.16 The holdings register — `src/import/holdings.js`
+
+`data/comp-sc-books.xlsx` is the library's register: one row per physical copy with
+accession date, ISBN, author, title, Dewey call number and barcode (850 copies). The
+importer reads it with a small built-in .xlsx reader (no new dependency) and:
+
+- groups copies into **editions** by valid ISBN (else title + author + call number) and
+  editions into **books** by normalised title and author surname. One ISBN always lands in
+  one book even when rows spell the author differently ("Cormen, Thomas H." / "Cormen
+  Thomas"). Result: 541 books, 571 editions, 850 copies, real barcodes kept;
+- cleans messy cells: several ISBNs or notes in one cell ("9780123848697 (pbk.)",
+  "a | b | c") give the first ISBN with a valid check digit; "Surname, Given" becomes
+  "Given Surname"; cataloguing punctuation is trimmed from titles; "0000-00-00" dates
+  become unknown;
+- derives **subjects from the Dewey number** (e.g. 005.133 Programming Languages, 005.74
+  Databases and Data, 006.31 AI and Machine Learning), all under "Computer Science";
+- leaves the 16 books whose rows have no author as `NEEDS_REVIEW`, hidden from search and
+  listed on the librarian desk until someone adds the author.
+
+### 5.17 Covers and missing details from Google Books — `src/services/enrich.js`
+
+The register has no covers, years, publishers or descriptions. With a Google Books API
+key (`GOOGLE_BOOKS_API_KEY`; the API is free, about 1,000 lookups a day) each edition is
+looked up by ISBN:
+
+- **Cover**: Google's cover image is downloaded and stored like an uploaded cover (same
+  JPEG/PNG and 2 MB checks, a `cover_image` row with source `books.google.com`), so
+  readers' browsers never contact Google. Editions without an ISBN get a title + author
+  search, used for the cover only and only when the titles match. If Google has no image,
+  Open Library is tried.
+- **Details**: only empty fields are filled (year, publisher, description, and authors
+  when a book has none, which also moves it out of "Needs review"). Nothing a librarian
+  entered is overwritten.
+- Every attempt is logged in `audit_log` (`edition.enrich`), so the bulk run never looks
+  the same edition up twice.
+
+Run it for everything with `npm run enrich:google` (`-- --limit 200` to cap it), or for
+one book from its page: Librarian tools > "Fill in from Google Books".
 
 ---
 
@@ -505,7 +616,10 @@ author --< book_author >-- book --< book_subject >-- subject
 ```
 
 Supporting tables: `loan_policy`, `wishlist_item`, `user_interest`, `list_bookmark`,
-`list_activity`, `notification`, `audit_log`, `schema_migrations`.
+`list_activity`, `notification`, `audit_log`, `schema_migrations`, and from A5
+(`migrations/002_a5_changes.sql`): `app_session`, `cover_image`, `review`, `list_message`.
+New columns: `edition.call_number`, `edition.cover_image_id`, `copy.accessioned_on`,
+`list_entry.required`, `reading_list.chat_mode`, `notification.next_attempt_at`.
 
 Constraints that enforce the rules independently of the application:
 
@@ -518,6 +632,9 @@ Constraints that enforce the rules independently of the application:
 | check: `status = 'WAITING'` exactly when `queue_position` is not null | only waiting holds occupy the queue |
 | unique `edition.isbn`, unique `copy.barcode`, unique `users.email` | no exact duplicates |
 | primary key `list_entry(list_id, book_id)` | a book appears once per list |
+| `review`: CHECK rating 1..5, CHECK length(body) <= 2000, UNIQUE (user_id, book_id) | valid ratings, one review per reader per book (ER10) |
+| `reading_list`: CHECK `course_code IS NULL OR chat_mode <> 'open'` | a course list's discussion is off or moderated |
+| `cover_image`: CHECK type JPEG/PNG, size <= 2 MB, UNIQUE object_key | cover metadata matches what storage accepts (ER6) |
 
 Indexes that serve the main queries: GIN on `edition.search_doc` (text search), trigram
 GIN on `book.title` (duplicate detection), partial index on available copies
@@ -539,19 +656,24 @@ need the header `X-Requested-With`.
 | GET `/books/:id` | member | book page; librarians also see copies and who has them |
 | POST `/editions/:id/holds` | member | place a hold |
 | DELETE `/holds/:id` | member (own) | cancel a hold |
-| POST `/loans/:id/renew` | borrower or librarian | renew once |
+| GET `/books/:id/reviews?cursor=&limit=`; POST `/books/:id/reviews` | member | read, write reviews |
+| PATCH `/reviews/:id`; DELETE `/reviews/:id` | author (delete: author or librarian) | edit, delete a review |
 | GET `/profile`; PUT `/profile/interests` | member | own reading profile |
 | PUT, DELETE `/wishlist/:bookId` | member | wishlist |
 | GET `/recommendations`; GET `/analytics` | member | discovery |
 | GET `/notifications`; POST `/notifications/read` | member | in-app notifications |
-| GET `/lists?scope=public\|mine\|shared\|bookmarked&q=&course=`; POST `/lists` | member | browse, create |
+| GET `/lists?scope=public\|mine\|shared\|bookmarked&q=&course=&sort=recent\|bookmarks\|title\|course`; POST `/lists` | member | browse, create |
 | GET, PATCH, DELETE `/lists/:id` | per list permissions | read, edit, delete |
-| POST `/lists/:id/entries`; DELETE `/lists/:id/entries/:bookId`; PUT `/lists/:id/entries/order` | owner, editor | list contents |
+| POST `/lists/:id/entries`; PATCH, DELETE `/lists/:id/entries/:bookId`; PUT `/lists/:id/entries/order` | owner, editor | list contents, required flag, notes |
+| GET `/lists/:id/messages?before=&limit=`; POST `/lists/:id/messages` | anyone who can view a public list | discussion room |
+| POST `/lists/:id/messages/:messageId/approve` | list owner, admin | approve a pending message |
+| POST `/lists/:id/messages/:messageId/remove` | author, list owner, admin | remove a message |
 | POST `/lists/:id/contributors`; DELETE `/lists/:id/contributors/:userId` | owner (or self, to leave) | sharing |
 | PUT, DELETE `/lists/:id/bookmark` | anyone who can view | bookmark |
 | POST `/books`; PATCH `/books/:id`; POST `/books/:id/editions` | librarian | catalogue |
 | PATCH, DELETE `/editions/:id`; POST `/editions/:id/copies`; DELETE `/copies/:id` | librarian | catalogue |
 | POST `/editions/:id/cover/upload-url`, `/editions/:id/cover/confirm` | librarian | cover upload |
+| POST `/editions/:id/enrich` | librarian | cover and missing details from Google Books |
 | POST `/catalogue/import`; GET `/catalogue/review` | librarian | Open Library import, incomplete records |
 | POST `/loans/checkout`, `/loans/return`; GET `/loans/overdue`, `/loans/open`, `/borrowers?q=` | librarian | the desk |
 | GET, POST `/admin/users`; PATCH `/admin/users/:id`; POST `/admin/lists/:id/reassign` | admin | accounts |
@@ -563,9 +685,9 @@ Outside `/api`: `GET /healthz` (load balancer health check) and `POST /internal/
 
 ## 8. Tests and what they prove
 
-`npm test` runs 50 tests against a real PostgreSQL database (`ashoka_library_test`, created
-automatically next to the development one). All 50 pass. They follow the verification plan
-in A4 section 4.4.
+`npm test` runs 78 tests against a real PostgreSQL database (`ashoka_library_test`, created
+automatically next to the development one). All 78 pass. They follow the verification plan
+in A4 section 4.4, plus the A5 additions.
 
 | A4 plan item | Test file | What is checked |
 |---|---|---|
@@ -580,7 +702,15 @@ in A4 section 4.4.
 | FR11, FR13 privacy | `api.test.js` | profiles show only the caller's activity; analytics contain no names or emails; a trend cell appears only at 3 distinct borrowers |
 | FR12 recommendations | `recommendations.test.js` | a hand-computed scoring example; end to end with a known top result; borrowed, wishlisted and private-list books never appear |
 | ER6 covers | `api.test.js` | full upload flow; wrong type, oversize, tampered link, another edition's upload and a non-image file are all refused |
-| ER8 email | `holds.test.js` | a failing mailer leaves the reservation in place and stops after 5 attempts |
+| ER8 email | `holds.test.js` | a failing mailer leaves the reservation in place, backs off before retrying, and stops after 5 attempts |
+| A5 S8 sessions | `api.test.js` | the cookie is opaque, only its hash is stored, and it stops working after sign-out |
+| A5 S7 covers | `api.test.js` | metadata, SHA-256 and uploader land in `cover_image` |
+| A5 S2 | `circulation.test.js` | renewal is gone (no function, no column) |
+| FR14, ER10, T14 reviews | `reviews.test.js` | ratings 0 and 6 refused (422), 1 and 5 accepted, duplicate 409 "edit instead"; database CHECK and UNIQUE as a second line; derived average; author-only edit; librarian removal; keyset paging; top-rated threshold of 3 |
+| Discussion rooms | `discussion.test.js` | open room on public lists; none on private/shared (stranger gets the same 404 as a missing list); course lists off by default, never open (service and database), moderated posts hidden until approved; moderation rights; validation; flood limit; paging |
+| A5 S9 required flag, 6.4 sorting | `discussion.test.js` | owners/editors only; title and course-code sort orders |
+| Google Books | `enrich.test.js` | fills only empty fields; never overwrites; covers stored locally from an ISBN match, or from a strict title match without touching metadata; librarian-only; clear error with no key; bulk run never repeats a lookup |
+| Holdings register | `holdings.test.js` | ISBN, author, title clean-up and Dewey subjects on real examples; grouping keeps one ISBN in one book; the real file loads one copy per row, is searchable, and a second import changes nothing |
 
 Also checked by hand in a headless browser against the seeded data: sign-in, search with
 filters, placing and cancelling a hold, checkout, a return that reserves for the next
@@ -620,13 +750,91 @@ Not done, or not verified:
   as possible later improvements and are not implemented.
 - Librarians cannot cancel a hold on a reader's behalf, and there is no screen for
   viewing the audit log or reassigning a list (the reassign API exists).
+- Discussion rooms poll every 5 seconds rather than using WebSockets. That is ample for
+  100 sessions and needs no extra infrastructure; it is not real-time to the second.
+- The holdings register has no publication years or publishers, so year filters do not
+  narrow imported books, and their covers are placeholders until a librarian uploads one
+  or imports the ISBN from Open Library.
 - A search made only of English stop words (for example "the") returns nothing.
 - The local login limiter and the in-process job timers assume a single server. On AWS
   with several instances, use WAF and EventBridge as described in section 4.
-- Sample data: book metadata is real public bibliographic data; every user, loan, hold
-  and list is invented.
+- Sample data: the catalogue is the library's real Computer Science holdings register;
+  every user, loan, hold, list, review and message is invented.
 
 For the AI-SDLC log the brief asks for: this implementation was generated with Claude
 Code from the brief and A4. The evidence that it works is the test suite and the manual
 walkthrough above, both of which you can re-run; the team should read the code in
 `src/services/` and be able to explain it before submitting.
+
+---
+
+## 10. Assignment 5 changes, and where they are
+
+A5 (Technical Design, Testing and Development Plan) changed the scope and design. Each
+change and where it lives:
+
+| A5 item | What changed | Where |
+|---|---|---|
+| Product name | The application is **Ashoka CatalogIQ** | `public/index.html`, `public/app.js`, this README |
+| S1 | One cloud provider: AWS | section 4 (unchanged from the build) |
+| S2 | Loan renewal removed from version 1 | `circulation.js`, migration 002, `circulation.test.js` |
+| S3 | Loan length from `loan_policy` by role, default 14 days | `circulation.js` (already so) |
+| S4 | `queue_position` NULL unless WAITING; deferrable uniqueness | `001_schema.sql` (already so) |
+| S5 | Owner only in `reading_list.owner_id`; contributors ignored on private lists | `lists.js` `visibleTo()` (already so) |
+| S6 | Notifications written as outbox rows in the same transaction; retry schedule | `notifications.js`, `notification.next_attempt_at` |
+| S7 | Cover metadata in a `cover_image` table, with SHA-256 and uploader | migration 002, `catalogue.js` `saveCover` |
+| S8 | Opaque sessions backed by a table | migration 002 `app_session`, `auth.js` |
+| S9 | Book reviews (FR14, ER10) and a required flag on list entries | `reviews.js`, `lists.js` `updateEntry`, migration 002 |
+| 4.2 | Validation errors answer 422; ER10 answers 409 | `http.js` `badRequest`, `reviews.js` |
+| 6.4 | Lists sortable by recency, bookmarks, title or course code | `lists.js` `browseLists` |
+| 6.6 | Cover confirm hashes the stored bytes | `catalogue.js`, `storage.js` `read()` |
+| 7 | T14 and the session, cover, renewal and review tests | `test/` (78 tests) |
+| 9 | Screens: Search, Lists, Recommended, Dashboard, Profile, Librarian; search 300 ms after the last keystroke; "Available now. Ask at the library desk"; "Holds used: 3 of 5"; people ahead plus loan length instead of a date; messages beside the control that caused them; empty and loading states; one column and a menu button below 900 px, 44 px touch targets | `public/` |
+| 13 obs. 1 | Notification id in each email, so duplicates are recognisable | `notifications.js` |
+
+Beyond A5, added at the team's request:
+
+- **Discussion rooms on public reading lists**, absent by default and only ever moderated
+  on professors' course lists (section 5.15).
+- **The holdings register as the catalogue** (section 5.16).
+
+Not taken from A5: the A5 stack table proposes Python/FastAPI/SQLAlchemy and a React
+SPA. This build stays on Node.js/Express with a framework-free client, which already
+implements the same API contract, transactions and lock order and has a passing test
+suite; a rewrite would add risk without changing behaviour. The A5 design (functional
+core, explicit lock order, one permission predicate, derived availability) is followed
+in the existing modules.
+
+---
+
+## 11. Running it on a single Ubuntu VM
+
+Besides the AWS plan in section 4, the app runs on one small Ubuntu 24.04 server (it is
+deployed this way for the demonstration). Files are in `deploy/vm/`.
+
+| Piece | How |
+|---|---|
+| Node.js 22 | official tarball in `/opt/node` (checksum verified), linked into `/usr/local/bin` |
+| PostgreSQL 16 | Ubuntu package, listening on localhost only; role `catalogiq`, database `ashoka_catalogiq` |
+| App | `/home/hosting/ashoka-catalogiq`, owned by and run as the unprivileged `hosting` user |
+| Settings | `/home/hosting/ashoka-catalogiq/.env` (mode 600), written by `setup-db.sh` with random DB password, session secret and demo password (`SEED_PASSWORD`) |
+| Process | systemd unit `ashoka-catalogiq.service` (restarts on failure, read-only system, writes only to `var/`) |
+| Web | nginx on port 80 proxying to 127.0.0.1:3000 |
+| Memory | a 1 GB swap file, because the server has 512 MB of RAM |
+
+First install, as root: install `postgresql-16 nginx`, Node 22, run `deploy/vm/setup-db.sh`;
+then as `hosting` in the app folder: `npm ci --omit=dev`,
+`node --env-file=.env src/migrate.js`, `node --env-file=.env src/seed.js`; then install the
+unit and the nginx site and `systemctl enable --now ashoka-catalogiq`.
+
+Updating: copy the new code into the folder (keep `.env` and `var/`), then as `hosting`
+run `npm ci --omit=dev` and `node --env-file=.env src/migrate.js`, and as root
+`systemctl restart ashoka-catalogiq`. Logs: `journalctl -u ashoka-catalogiq`.
+
+It is served over plain HTTP (`SECURE_COOKIES=false`) because there is no domain yet. With
+a domain, add a certificate (for example `certbot --nginx`) and remove `SECURE_COOKIES`.
+Email is printed to the journal (`MAIL_DRIVER=console`) and covers are stored on the
+server's disk (`STORAGE_DRIVER=local`). `GOOGLE_BOOKS_API_KEY` in `.env` enables covers
+and details from Google Books; run `node --env-file=.env src/services/enrich.js` as
+`hosting` after loading new holdings.
+

@@ -1,0 +1,24 @@
+[Unit]
+Description=Ashoka CatalogIQ (library management and book discovery)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=hosting
+Group=hosting
+WorkingDirectory=/home/hosting/ashoka-catalogiq
+ExecStart=/usr/local/bin/node --env-file=/home/hosting/ashoka-catalogiq/.env src/server.js
+Restart=on-failure
+RestartSec=3
+# Hardening: the app needs only its own directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/hosting/ashoka-catalogiq/var
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,8 +1,8 @@
 // Authentication and role checks (FR1).
 //
-// Passwords: salted scrypt hashes. Sessions: a signed token in an HttpOnly
-// cookie that holds only the user id; the user row is re-read on every
-// request, so a role change or deactivation takes effect on the next request.
+// Passwords: salted scrypt hashes. Sessions (A5 S8): an opaque random token in
+// an HttpOnly cookie, looked up in app_session on every request together with
+// the user row, so a role change or deactivation takes effect on the next request.
 
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
@@ -27,32 +27,34 @@ export async function verifyPassword(password, stored) {
   return crypto.timingSafeEqual(actual, expected);
 }
 
-const hmac = (payload) => crypto.createHmac('sha256', config.sessionSecret).update(payload).digest('base64url');
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
-function signSession(userId) {
-  const payload = Buffer.from(JSON.stringify({ uid: userId, exp: Date.now() + config.sessionHours * 3600_000 })).toString('base64url');
-  return `${payload}.${hmac(payload)}`;
+// A5 S8: the cookie holds a random opaque token; the database keeps only its
+// SHA-256 in app_session. Signing out deletes the row, so a copied cookie
+// stops working at once, and role changes apply on the next request.
+export async function createSession(userId) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  await query(
+    `INSERT INTO app_session (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(hours => $3))`,
+    [sha256(token), userId, config.sessionHours],
+  );
+  // Opportunistic clean-up of long-expired rows; cheap thanks to the expiry index.
+  query(`DELETE FROM app_session WHERE expires_at < now() - interval '1 day'`).catch(() => {});
+  return token;
 }
 
-function readSession(token) {
-  const [payload, sig] = String(token || '').split('.');
-  if (!payload || !sig) return null;
-  const expected = hmac(payload);
-  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
-  try {
-    const data = JSON.parse(Buffer.from(payload, 'base64url').toString());
-    return data.exp > Date.now() ? data : null;
-  } catch {
-    return null;
-  }
+export async function destroySession(req) {
+  const token = cookieValue(req, COOKIE);
+  if (token) await query('DELETE FROM app_session WHERE token_hash = $1', [sha256(token)]);
 }
 
-export function setSessionCookie(res, userId) {
+export async function setSessionCookie(res, userId) {
   // AWS-INTEGRATION [7: HTTPS at the load balancer]
   // "Secure" is set in production, so the cookie is only ever sent over the
   // HTTPS listener of the Application Load Balancer (certificate from ACM).
-  const secure = config.env === 'production' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `${COOKIE}=${signSession(userId)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${config.sessionHours * 3600}${secure}`);
+  const secure = config.env === 'production' && config.secureCookies ? '; Secure' : '';
+  const token = await createSession(userId);
+  res.setHeader('Set-Cookie', `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${config.sessionHours * 3600}${secure}`);
 }
 
 export function clearSessionCookie(res) {
@@ -70,9 +72,14 @@ function cookieValue(req, name) {
 // Attaches req.user (or null). Inactive accounts are treated as signed out.
 export async function authenticate(req, _res, next) {
   req.user = null;
-  const session = readSession(cookieValue(req, COOKIE));
-  if (session) {
-    const { rows } = await query('SELECT id, email, name, role, is_active FROM users WHERE id = $1', [session.uid]);
+  const token = cookieValue(req, COOKIE);
+  if (token && /^[A-Za-z0-9_-]{20,100}$/.test(token)) {
+    const { rows } = await query(
+      `SELECT u.id, u.email, u.name, u.role, u.is_active
+         FROM app_session s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = $1 AND s.expires_at > now()`,
+      [sha256(token)],
+    );
     if (rows[0]?.is_active) req.user = rows[0];
   }
   next();

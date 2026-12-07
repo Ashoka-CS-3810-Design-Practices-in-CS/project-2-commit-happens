@@ -1,4 +1,4 @@
-// FR4, FR5: checkout, return, renewal, overdue.
+// FR4, FR5: checkout, return, overdue (renewal removed in A5 S2).
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
@@ -86,20 +86,10 @@ test('inactive borrowers and unknown borrowers are rejected without changes (ER3
   assert.equal(await copyStatus(book.barcodes[0]), 'AVAILABLE');
 });
 
-test('renewal: once, only by the borrower or a librarian, and not while someone waits', async () => {
-  const book = await mkBook(librarian);
-  const [borrower, other] = [await mkUser(), await mkUser()];
-  const out = await lend(borrower, book.barcodes[0]);
-
-  await assert.rejects(circulation.renewLoan({ actor: other, loanId: out.loan.id }), { status: 404 });
-  const renewed = await circulation.renewLoan({ actor: borrower, loanId: out.loan.id });
-  assert.equal(Math.round((renewed.due_at - out.loan.due_at) / 86_400_000), 14);
-  await assert.rejects(circulation.renewLoan({ actor: borrower, loanId: out.loan.id }), { code: 'renewal_limit' });
-
-  const second = await mkBook(librarian);
-  const out2 = await lend(borrower, second.barcodes[0]);
-  await holds.placeHold(other.id, second.editionId);
-  await assert.rejects(circulation.renewLoan({ actor: borrower, loanId: out2.loan.id }), { code: 'others_waiting' });
+test('loan renewal is not part of version 1 (A5 S2)', async () => {
+  assert.equal(circulation.renewLoan, undefined);
+  const cols = (await query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'loan'`)).rows.map((r) => r.column_name);
+  assert.ok(!cols.includes('renewed_count'));
 });
 
 test('overdue is computed from dates and sorted by days overdue', async () => {

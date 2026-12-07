@@ -171,7 +171,17 @@ test('a failed email leaves the reservation in place and is retried a limited nu
   await query('UPDATE notification SET sent_at = now() WHERE user_id <> $1', [a.id]);
 
   setMailerForTests({ send: async () => { throw new Error('SES timeout'); } });
-  for (let i = 0; i < 7; i += 1) await deliverPendingEmails();
+  await deliverPendingEmails();
+  // A failure schedules the retry later (exponential back-off), so an
+  // immediate second run does not resend.
+  const backoff = (await query('SELECT attempts, next_attempt_at > now() AS later FROM notification WHERE user_id = $1', [a.id])).rows[0];
+  assert.deepEqual([backoff.attempts, backoff.later], [1, true]);
+  await deliverPendingEmails();
+  assert.equal((await query('SELECT attempts FROM notification WHERE user_id = $1', [a.id])).rows[0].attempts, 1);
+  for (let i = 0; i < 7; i += 1) {
+    await query('UPDATE notification SET next_attempt_at = now() WHERE user_id = $1', [a.id]);
+    await deliverPendingEmails();
+  }
   const note = (await query('SELECT sent_at, attempts, last_error FROM notification WHERE user_id = $1', [a.id])).rows[0];
   assert.equal(note.sent_at, null);
   assert.equal(note.attempts, 5);
@@ -180,7 +190,8 @@ test('a failed email leaves the reservation in place and is retried a limited nu
 
   const sent = [];
   setMailerForTests({ send: async (m) => { sent.push(m); } });
-  await query('UPDATE notification SET attempts = 0 WHERE user_id = $1', [a.id]);
+  await query('UPDATE notification SET attempts = 0, next_attempt_at = now() WHERE user_id = $1', [a.id]);
   assert.deepEqual(await deliverPendingEmails(), { sent: 1, failed: 0 });
   assert.equal(sent[0].to, a.email);
+  assert.match(sent[0].text, /ref\. N\d+/);
 });

@@ -9,12 +9,14 @@ import { badRequest, notFound } from '../http.js';
 import { coverUrl } from '../aws/storage.js';
 import { listLoansForUser } from './circulation.js';
 import { expireDueHolds } from './holds.js';
+import { reviewsByUser } from './reviews.js';
+import { config } from '../config.js';
 
 export async function getProfile(user) {
   // "Check on access": never show a pickup window that has already passed.
   await expireDueHolds();
 
-  const [activeLoans, history, holds, wishlist, interests, lists] = await Promise.all([
+  const [activeLoans, history, holds, wishlist, interests, lists, myReviews] = await Promise.all([
     listLoansForUser(user.id, { open: true }),
     listLoansForUser(user.id, { open: false }),
     query(
@@ -29,7 +31,7 @@ export async function getProfile(user) {
       `SELECT b.id AS book_id, b.title, w.added_at,
               (SELECT COALESCE(json_agg(a.name ORDER BY ba.position), '[]'::json)
                  FROM book_author ba JOIN author a ON a.id = ba.author_id WHERE ba.book_id = b.id) AS authors,
-              (SELECT e.cover_key FROM edition e WHERE e.book_id = b.id AND e.removed_at IS NULL AND e.cover_key IS NOT NULL ORDER BY e.id LIMIT 1) AS cover_key
+              (SELECT ci.object_key FROM edition e JOIN cover_image ci ON ci.id = e.cover_image_id WHERE e.book_id = b.id AND e.removed_at IS NULL ORDER BY e.id LIMIT 1) AS cover_key
          FROM wishlist_item w JOIN book b ON b.id = w.book_id
         WHERE w.user_id = $1 ORDER BY w.added_at DESC`,
       [user.id],
@@ -52,6 +54,7 @@ export async function getProfile(user) {
         ORDER BY l.title`,
       [user.id],
     ),
+    reviewsByUser(user.id),
   ]);
 
   return {
@@ -59,6 +62,8 @@ export async function getProfile(user) {
     active_loans: activeLoans,
     history,
     holds: holds.rows,
+    hold_limit: config.holdLimit,
+    reviews: myReviews,
     wishlist: wishlist.rows.map(({ cover_key: key, ...w }) => ({ ...w, cover_url: coverUrl(key) })),
     interests: interests.rows,
     lists: lists.rows,
@@ -92,7 +97,7 @@ export async function setInterests(userId, subjectIds) {
 const TREND_MIN_BORROWERS = 3;
 
 export async function getAnalytics() {
-  const [popular, curated, trends] = await Promise.all([
+  const [popular, curated, trends, rated] = await Promise.all([
     // Distinct borrowers, so one keen reader cannot inflate a count.
     query(
       `SELECT b.id AS book_id, b.title, count(DISTINCT l.user_id) AS borrowers
@@ -117,12 +122,23 @@ export async function getAnalytics() {
         ORDER BY 1, 3 DESC, 2`,
       [TREND_MIN_BORROWERS],
     ),
+    // Average of reader reviews; a book needs reviews from 3 different people.
+    query(
+      `SELECT b.id AS book_id, b.title, round(avg(r.rating)::numeric, 1)::float AS average, count(*) AS reviews
+         FROM review r JOIN book b ON b.id = r.book_id
+        WHERE b.removed_at IS NULL
+        GROUP BY b.id HAVING count(*) >= $1
+        ORDER BY average DESC, reviews DESC, b.title LIMIT 10`,
+      [TREND_MIN_BORROWERS],
+    ),
   ]);
   return {
     popular: popular.rows,
     frequently_curated: curated.rows,
     trends: trends.rows,
+    top_rated: rated.rows,
     notes: {
+      top_rated: `Average reader rating; a book appears once at least ${TREND_MIN_BORROWERS} people have reviewed it.`,
       popular: 'Distinct borrowers per book over the last 90 days.',
       frequently_curated: 'Number of public reading lists that include the book.',
       trends: `Distinct borrowers per month and subject over six months; shown only when at least ${TREND_MIN_BORROWERS} people contribute.`,

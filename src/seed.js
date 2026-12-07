@@ -1,8 +1,9 @@
 // Sample data:  npm run seed            (refuses if data already exists)
 //               npm run seed -- --reset (wipes every table first)
 //
-// Book metadata is public bibliographic data; all users, loans, holds and
-// lists are invented (Assignment 4, assumption 5). Current loans, holds and
+// The catalogue is the library's real Computer Science holdings register
+// (data/comp-sc-books.xlsx); all users, loans, holds, lists, reviews and
+// messages are invented (Assignment 4, assumption 5). Current loans, holds and
 // lists are created through the same service functions the API uses, so the
 // seeded state obeys every invariant.
 
@@ -11,11 +12,12 @@ import { loadConfig } from './config.js';
 import { closePool, query } from './db.js';
 import { hashPassword } from './auth.js';
 import { migrate } from './migrate.js';
-import * as catalogue from './services/catalogue.js';
 import * as circulation from './services/circulation.js';
 import * as holds from './services/holds.js';
 import * as lists from './services/lists.js';
 import * as profile from './services/profile.js';
+import * as reviews from './services/reviews.js';
+import { importHoldings } from './import/holdings.js';
 
 const DOMAIN = 'ashoka.edu.in';
 const USERS = [
@@ -32,47 +34,25 @@ const USERS = [
   ['sara', 'Sara Fernandes', 'student'],
 ];
 
-// [title, authors, subjects, isbn, publisher, year, copies]
-const BOOKS = [
-  ['Introduction to Algorithms', ['Thomas H. Cormen', 'Charles E. Leiserson', 'Ronald L. Rivest', 'Clifford Stein'], ['Algorithms', 'Computer Science'], '9780262033848', 'MIT Press', 2009, 2],
-  ['Algorithm Design', ['Jon Kleinberg', 'Éva Tardos'], ['Algorithms', 'Computer Science'], '9780321295354', 'Pearson', 2005, 2],
-  ['Algorithms', ['Robert Sedgewick', 'Kevin Wayne'], ['Algorithms', 'Computer Science'], '9780321573513', 'Addison-Wesley', 2011, 1],
-  ['Algorithms', ['Sanjoy Dasgupta', 'Christos Papadimitriou', 'Umesh Vazirani'], ['Algorithms', 'Computer Science'], '9780073523408', 'McGraw-Hill', 2006, 2],
-  ['Concrete Mathematics', ['Ronald L. Graham', 'Donald E. Knuth', 'Oren Patashnik'], ['Mathematics', 'Computer Science'], '9780201558029', 'Addison-Wesley', 1994, 1],
-  ['Structure and Interpretation of Computer Programs', ['Harold Abelson', 'Gerald Jay Sussman'], ['Programming', 'Computer Science'], '9780262510875', 'MIT Press', 1996, 2],
-  ['Introduction to the Theory of Computation', ['Michael Sipser'], ['Theory of Computation', 'Computer Science'], '9781133187790', 'Cengage', 2012, 2],
-  ['Designing Data-Intensive Applications', ['Martin Kleppmann'], ['Databases', 'Computer Science'], '9781449373320', "O'Reilly", 2017, 2],
-  ['Database System Concepts', ['Abraham Silberschatz', 'Henry F. Korth', 'S. Sudarshan'], ['Databases', 'Computer Science'], '9780078022159', 'McGraw-Hill', 2019, 2],
-  ['Design Patterns', ['Erich Gamma', 'Richard Helm', 'Ralph Johnson', 'John Vlissides'], ['Software Engineering', 'Computer Science'], '9780201633610', 'Addison-Wesley', 1994, 1],
-  ['Clean Code', ['Robert C. Martin'], ['Software Engineering', 'Computer Science'], '9780132350884', 'Prentice Hall', 2008, 2],
-  ['The Pragmatic Programmer', ['Andrew Hunt', 'David Thomas'], ['Software Engineering', 'Computer Science'], '9780201616224', 'Addison-Wesley', 1999, 1],
-  ['The Mythical Man-Month', ['Frederick P. Brooks Jr.'], ['Software Engineering'], '9780201835953', 'Addison-Wesley', 1995, 1],
-  ['Artificial Intelligence: A Modern Approach', ['Stuart Russell', 'Peter Norvig'], ['Artificial Intelligence', 'Computer Science'], '9780136042594', 'Pearson', 2009, 2],
-  ['Deep Learning', ['Ian Goodfellow', 'Yoshua Bengio', 'Aaron Courville'], ['Artificial Intelligence', 'Computer Science'], '9780262035613', 'MIT Press', 2016, 1],
-  ['Pattern Recognition and Machine Learning', ['Christopher M. Bishop'], ['Artificial Intelligence', 'Mathematics'], '9780387310732', 'Springer', 2006, 1],
-  ['Sapiens: A Brief History of Humankind', ['Yuval Noah Harari'], ['History'], '9780062316097', 'Harper', 2015, 2],
-  ['India After Gandhi', ['Ramachandra Guha'], ['History', 'Politics'], '9780060958589', 'Ecco', 2007, 2],
-  ['The Discovery of India', ['Jawaharlal Nehru'], ['History', 'Politics'], '9780195623598', 'Oxford University Press', 1989, 1],
-  ['The Argumentative Indian', ['Amartya Sen'], ['History', 'Philosophy', 'Politics'], '9780312426026', 'Picador', 2006, 2],
-  ['Orientalism', ['Edward W. Said'], ['History', 'Literature'], '9780394740676', 'Vintage', 1979, 1],
-  ['Poor Economics', ['Abhijit V. Banerjee', 'Esther Duflo'], ['Economics'], '9781610390934', 'PublicAffairs', 2012, 2],
-  ['Capital in the Twenty-First Century', ['Thomas Piketty'], ['Economics'], '9780674430006', 'Harvard University Press', 2014, 1],
-  ['Thinking, Fast and Slow', ['Daniel Kahneman'], ['Psychology', 'Economics'], '9780374533557', 'Farrar, Straus and Giroux', 2013, 2],
-  ['Freakonomics', ['Steven D. Levitt', 'Stephen J. Dubner'], ['Economics'], '9780060731335', 'William Morrow', 2005, 1],
-  ['The Republic', ['Plato'], ['Philosophy'], '9780140455113', 'Penguin Classics', 2007, 2],
-  ['Meditations', ['Marcus Aurelius'], ['Philosophy'], '9780812968255', 'Modern Library', 2003, 1],
-  ['The Structure of Scientific Revolutions', ['Thomas S. Kuhn'], ['Philosophy', 'Science'], '9780226458120', 'University of Chicago Press', 2012, 1],
-  ['A Brief History of Time', ['Stephen Hawking'], ['Science'], '9780553380163', 'Bantam', 1998, 2],
-  ['The Selfish Gene', ['Richard Dawkins'], ['Science'], '9780198788607', 'Oxford University Press', 2016, 1],
-  ['The God of Small Things', ['Arundhati Roy'], ['Literature'], '9780812979657', 'Random House', 2008, 2],
-  ["Midnight's Children", ['Salman Rushdie'], ['Literature'], '9780812976533', 'Random House', 2006, 1],
-  ['Nineteen Eighty-Four', ['George Orwell'], ['Literature', 'Politics'], '9780451524935', 'Signet Classics', 1961, 2],
-  ['Pride and Prejudice', ['Jane Austen'], ['Literature'], '9780141439518', 'Penguin Classics', 2002, 1],
-  ['To Kill a Mockingbird', ['Harper Lee'], ['Literature'], '9780061120084', 'Harper Perennial', 2006, 1],
-  ['Gitanjali', ['Rabindranath Tagore'], ['Literature', 'Poetry'], null, 'Macmillan', 1913, 1],
-];
-
 const email = (local) => `${local}@${DOMAIN}`;
+
+// Finds a book from the holdings register by title (and author surname).
+// Returns its id and its active editions, each with its copies' barcodes,
+// the edition with the fewest copies first (so scenarios can lend them all).
+async function pick(title, author) {
+  const { rows } = await query(
+    `SELECT b.id AS book_id, e.id AS edition_id,
+            (SELECT array_agg(c.barcode ORDER BY c.barcode) FROM copy c WHERE c.edition_id = e.id AND c.removed_at IS NULL) AS barcodes
+       FROM book b JOIN edition e ON e.book_id = b.id
+      WHERE lower(b.title) = lower($1) AND e.record_status = 'ACTIVE' AND e.removed_at IS NULL
+        AND EXISTS (SELECT 1 FROM book_author ba JOIN author a ON a.id = ba.author_id
+                     WHERE ba.book_id = b.id AND a.name ILIKE $2)
+      ORDER BY (SELECT count(*) FROM copy c WHERE c.edition_id = e.id), e.id`,
+    [title, `%${author}%`],
+  );
+  if (!rows.length) throw new Error(`Seed: "${title}" by ${author} is not in the holdings register.`);
+  return { bookId: rows[0].book_id, editions: rows.map((r) => ({ id: r.edition_id, barcodes: r.barcodes })), edition: { id: rows[0].edition_id, barcodes: rows[0].barcodes } };
+}
 
 export async function seed({ password = process.env.SEED_PASSWORD || 'ashoka-demo-1', quiet = false } = {}) {
   const say = (...args) => { if (!quiet) console.log(...args); };
@@ -89,49 +69,51 @@ export async function seed({ password = process.env.SEED_PASSWORD || 'ashoka-dem
   }
   const librarian = user.librarian;
 
-  // ---- catalogue
-  await query(`INSERT INTO subject (name) VALUES ('Computer Science') ON CONFLICT DO NOTHING`);
-  const book = {}; // title|firstAuthor -> { bookId, editionId, barcodes }
-  const ordered = [];
-  for (const [title, authors, subjects, isbn, publisher, year, copies] of BOOKS) {
-    let validIsbn = isbn;
-    try {
-      catalogue.normaliseIsbn(isbn);
-    } catch {
-      say(`  note: ISBN ${isbn} for "${title}" failed its check digit; stored without ISBN`);
-      validIsbn = null;
-    }
-    const created = await catalogue.createBook(librarian, {
-      title, authors, subjects, isbn: validIsbn, publisher, pub_year: year, copies, force_new: true,
-      description: `${title} by ${authors.join(', ')}.`,
-    });
-    const barcodes = (await query('SELECT barcode FROM copy WHERE edition_id = $1 ORDER BY barcode', [created.edition_id])).rows.map((r) => r.barcode);
-    const entry = { title, bookId: created.book_id, editionId: created.edition_id, barcodes };
-    book[`${title}|${authors[0]}`] = entry;
-    ordered.push(entry);
-  }
-  // Subject hierarchy: a search for "Computer Science" also finds its children.
-  await query(
-    `UPDATE subject SET parent_id = (SELECT id FROM subject WHERE name = 'Computer Science')
-      WHERE name IN ('Algorithms', 'Databases', 'Software Engineering', 'Artificial Intelligence', 'Theory of Computation', 'Programming')`,
-  );
-  // A second edition of one book, to show book / edition / copy as separate things.
-  const clrs = book['Introduction to Algorithms|Thomas H. Cormen'];
-  const clrs4 = await catalogue.addEdition(librarian, clrs.bookId, { isbn: '9780262046305', publisher: 'MIT Press', pub_year: 2022, copies: 1 });
+  // ---- catalogue: the library's own holdings register (data/comp-sc-books.xlsx)
+  const holdings = await importHoldings({ actorId: librarian.id, quiet });
+
+  const b = {
+    clrs: await pick('Introduction to Algorithms', 'Cormen'),
+    kleinberg: await pick('Algorithm design', 'Kleinberg'),
+    sen: await pick('Design and Analysis of Algorithms: a contemporary perspective', 'Sen'),
+    hein: await pick('Discrete Structures, Logic, and Computability', 'Hein'),
+    sicp: await pick('Structure and Interpretation of Computer Programs', 'Abelson'),
+    osc: await pick('Operating system concepts', 'Silberschatz'),
+    mos: await pick('Modern operating systems', 'Tanenbaum'),
+    elmasri: await pick('Database systems', 'Elmasri'),
+    dbconcepts: await pick('Database system concepts', 'Silberschatz'),
+    date: await pick('Introduction to database systems', 'Date'),
+    aima: await pick('Artificial intelligence: a modern approach', 'Russell'),
+    deep: await pick('Deep learning', 'Goodfellow'),
+    bishop: await pick('Pattern Recognition and Machine Learning', 'Bishop'),
+    thinkpy: await pick('Think Python', 'Downey'),
+    nltk: await pick('Natural Language Processing with Python', 'Bird'),
+    kr: await pick('The C programming language', 'Kernighan'),
+    pragmatics: await pick('Programming language pragmatics', 'Scott'),
+    compilers: await pick('Compilers', 'Aho'),
+    tanenbaumNet: await pick('Computer Networks', 'Tanenbaum'),
+    kurose: await pick('Computer Networking', 'Kurose'),
+    katz: await pick('Introduction to modern cryptography', 'Katz'),
+    cover: await pick('Elements of information theory', 'Cover'),
+    gleick: await pick('Chaos', 'Gleick'),
+    patterson: await pick('Computer organization and design', 'Patterson'),
+    headfirst: await pick('Head First Design Patterns', 'Freeman'),
+  };
 
   // ---- borrowing history (closed loans over the last five months, for trends)
+  const pool = [b.clrs, b.kleinberg, b.sen, b.sicp, b.thinkpy, b.kr, b.aima, b.deep, b.bishop, b.mos, b.dbconcepts, b.kurose, b.nltk, b.pragmatics];
   const students = ['aarav', 'diya', 'kabir', 'meera', 'rohan', 'sara', 'researcher', 'staff'];
   let history = 0;
   for (let month = 5; month >= 1; month -= 1) {
     for (const [i, local] of students.entries()) {
-      for (const pick of [(i * 5 + month * 3) % ordered.length, (i * 2 + month * 7 + 1) % ordered.length, (i + month) % 6]) {
-        const target = ordered[pick];
+      for (const pickIndex of [(i * 5 + month * 3) % pool.length, (i * 2 + month * 7 + 1) % pool.length, (i + month) % 6]) {
+        const target = pool[pickIndex].editions.at(-1); // the edition with the most copies
         await query(
           `INSERT INTO loan (copy_id, user_id, issued_by, borrowed_at, due_at, returned_at)
            SELECT c.id, $2, $3, t.at, t.at + interval '14 days', t.at + interval '9 days'
              FROM copy c, (SELECT now() - make_interval(months => $4, days => $5) AS at) t
             WHERE c.barcode = $1`,
-          [target.barcodes[0], user[local].id, librarian.id, month, i + pick % 5],
+          [target.barcodes.at(-1), user[local].id, librarian.id, month, i + (pickIndex % 5)],
         );
         history += 1;
       }
@@ -141,69 +123,103 @@ export async function seed({ password = process.env.SEED_PASSWORD || 'ashoka-dem
   // ---- current state, through the real services
   const lend = (local, barcode) => circulation.checkout({ librarianId: librarian.id, borrowerEmail: email(local), barcode });
 
-  // Both third-edition copies of CLRS are out, and two readers are queueing.
-  await lend('aarav', clrs.barcodes[0]);
-  await lend('diya', clrs.barcodes[1]);
-  await holds.placeHold(user.kabir.id, clrs.editionId);
-  await holds.placeHold(user.meera.id, clrs.editionId);
+  // Every copy of "Operating system concepts" is out, and two readers are queueing.
+  const borrowers = ['aarav', 'diya', 'rohan', 'staff'];
+  for (const [i, barcode] of b.osc.edition.barcodes.entries()) await lend(borrowers[i % borrowers.length], barcode);
+  await holds.placeHold(user.kabir.id, b.osc.edition.id);
+  await holds.placeHold(user.meera.id, b.osc.edition.id);
 
   // A returned copy that is now READY for the next reader.
-  const sedgewick = book['Algorithms|Robert Sedgewick'];
-  await lend('rohan', sedgewick.barcodes[0]);
-  await holds.placeHold(user.sara.id, sedgewick.editionId);
-  await circulation.returnCopy({ barcode: sedgewick.barcodes[0] });
+  const ready = b.elmasri.edition;
+  for (const barcode of ready.barcodes.slice(1)) await lend('researcher', barcode);
+  await lend('rohan', ready.barcodes[0]);
+  await holds.placeHold(user.sara.id, ready.id);
+  await circulation.returnCopy({ barcode: ready.barcodes[0] });
 
   // An overdue loan (back-dated after checkout so the due date is in the past).
-  const sapiens = book['Sapiens: A Brief History of Humankind|Yuval Noah Harari'];
-  const late = await lend('kabir', sapiens.barcodes[0]);
+  const late = await lend('kabir', b.aima.edition.barcodes[0]);
   await query(`UPDATE loan SET borrowed_at = now() - interval '20 days', due_at = now() - interval '6 days' WHERE id = $1`, [late.loan.id]);
 
-  await lend('prof.rao', book['Deep Learning|Ian Goodfellow'].barcodes[0]);
-  await lend('meera', book['Poor Economics|Abhijit V. Banerjee'].barcodes[0]);
+  await lend('prof.rao', b.deep.edition.barcodes[0]);
+  await lend('meera', b.thinkpy.edition.barcodes[0]);
 
   // ---- reading lists
-  const id = (key) => book[key].bookId;
   const course = await lists.createList(user['prof.rao'], {
     title: 'CS-1203 Data Structures and Algorithms: course readings',
-    description: 'Required and recommended reading for the Monsoon semester.',
+    description: 'Required and suggested reading for the Monsoon semester. Required books are on 2-hour reserve at the desk.',
     visibility: 'shared', course_code: 'CS-1203',
-    books: [id('Introduction to Algorithms|Thomas H. Cormen'), id('Algorithm Design|Jon Kleinberg'), id('Algorithms|Sanjoy Dasgupta'), id('Concrete Mathematics|Ronald L. Graham')],
+    books: [b.clrs.bookId, b.kleinberg.bookId, b.sen.bookId, b.hein.bookId],
+    required: [b.clrs.bookId, b.kleinberg.bookId],
   });
   await lists.setContributors(user['prof.rao'], course.id, {
     invites: [{ email: email('aarav'), role: 'editor' }, { email: email('diya'), role: 'viewer' }, { email: email('kabir'), role: 'viewer' }],
   });
 
+  // A public course list whose discussion room the professor moderates.
+  const osCourse = await lists.createList(user['prof.rao'], {
+    title: 'CS-2340 Operating Systems: reading list',
+    description: 'Public so that anyone auditing the course can follow along. Questions go to the moderated discussion.',
+    visibility: 'public', course_code: 'CS-2340', chat_mode: 'moderated',
+    books: [b.osc.bookId, b.mos.bookId, b.patterson.bookId, b.kr.bookId],
+    required: [b.osc.bookId],
+  });
+
   const publicLists = [
-    ['diya', 'Algorithms interview prep', 'What I actually used.', ['Introduction to Algorithms|Thomas H. Cormen', 'Algorithms|Robert Sedgewick', 'Algorithm Design|Jon Kleinberg', 'Structure and Interpretation of Computer Programs|Harold Abelson']],
-    ['kabir', 'Building real systems', 'Beyond the syllabus.', ['Designing Data-Intensive Applications|Martin Kleppmann', 'Clean Code|Robert C. Martin', 'The Pragmatic Programmer|Andrew Hunt', 'Design Patterns|Erich Gamma', 'Database System Concepts|Abraham Silberschatz']],
-    ['meera', 'Understanding modern India', 'History and argument.', ['India After Gandhi|Ramachandra Guha', 'The Argumentative Indian|Amartya Sen', 'The Discovery of India|Jawaharlal Nehru', "Midnight's Children|Salman Rushdie", 'The God of Small Things|Arundhati Roy']],
-    ['rohan', 'Economics without the equations', '', ['Poor Economics|Abhijit V. Banerjee', 'Thinking, Fast and Slow|Daniel Kahneman', 'Freakonomics|Steven D. Levitt', 'Capital in the Twenty-First Century|Thomas Piketty']],
-    ['sara', 'Machine learning from first principles', '', ['Pattern Recognition and Machine Learning|Christopher M. Bishop', 'Deep Learning|Ian Goodfellow', 'Artificial Intelligence: A Modern Approach|Stuart Russell', 'Introduction to Algorithms|Thomas H. Cormen']],
-    ['researcher', 'Philosophy of science starter', '', ['The Structure of Scientific Revolutions|Thomas S. Kuhn', 'The Selfish Gene|Richard Dawkins', 'A Brief History of Time|Stephen Hawking', 'The Republic|Plato']],
+    ['diya', 'Algorithms interview prep', 'What I actually used.', [b.clrs, b.sen, b.kleinberg, b.sicp]],
+    ['kabir', 'Building real systems', 'Beyond the syllabus.', [b.dbconcepts, b.date, b.mos, b.headfirst, b.tanenbaumNet]],
+    ['meera', 'Getting started with Python', 'From zero to useful scripts.', [b.thinkpy, b.nltk, b.sicp]],
+    ['rohan', 'Networks and security', '', [b.kurose, b.tanenbaumNet, b.katz, b.cover]],
+    ['sara', 'Machine learning from first principles', '', [b.bishop, b.deep, b.aima, b.clrs]],
+    ['researcher', 'Languages and compilers', '', [b.pragmatics, b.compilers, b.kr, b.sicp]],
   ];
-  for (const [owner, title, description, keys] of publicLists) {
-    await lists.createList(user[owner], { title, description, visibility: 'public', books: keys.map(id) });
+  const listId = {};
+  for (const [owner, title, description, picks] of publicLists) {
+    listId[owner] = (await lists.createList(user[owner], { title, description, visibility: 'public', books: picks.map((x) => x.bookId) })).id;
   }
-  await lists.createList(user.aarav, { title: 'Summer reading (private)', visibility: 'private', books: [id('Nineteen Eighty-Four|George Orwell'), id('Meditations|Marcus Aurelius')] });
+  await lists.createList(user.aarav, { title: 'Summer reading (private)', visibility: 'private', books: [b.gleick.bookId, b.cover.bookId] });
+
+  // ---- discussion rooms
+  const say1 = (local, id, body) => lists.postMessage(user[local], id, { body });
+  await say1('aarav', listId.diya, 'Is CLRS worth it for interviews, or is it too much theory?');
+  await say1('diya', listId.diya, 'Do chapters 15-16 (DP and greedy) properly, skim the rest. Kleinberg is friendlier for the proofs.');
+  await say1('kabir', listId.diya, 'Sen is great for the randomised stuff, it is on the shelf at 005.1.');
+  await say1('meera', listId.meera, 'Think Python has 5 copies, so you rarely have to wait for it.');
+  await say1('prof.rao', osCourse.id, 'Welcome. Read chapters 1-3 of Silberschatz before the first lecture.');
+  const q = await say1('sara', osCourse.id, 'Is the 10th edition of the Silberschatz book fine, or do we need the latest?');
+  await lists.moderateMessage(user['prof.rao'], osCourse.id, q.id, 'approve');
+  await say1('rohan', osCourse.id, 'Will the midterm cover scheduling?'); // left pending for the professor
+
+  // ---- reviews
+  const review = (local, x, rating, body) => reviews.createReview(user[local], x.bookId, { rating, body });
+  await review('diya', b.clrs, 5, 'The reference. Dense, but every proof is there when you need it.');
+  await review('aarav', b.clrs, 4, 'Heavy for a first course; pair it with lecture notes.');
+  await review('kabir', b.clrs, 4, 'Exercises are excellent.');
+  await review('meera', b.thinkpy, 5, 'Best first programming book I have read. Short chapters, good exercises.');
+  await review('rohan', b.thinkpy, 4, '');
+  await review('sara', b.thinkpy, 5, 'Clear and friendly.');
+  await review('sara', b.bishop, 5, 'Hard going but worth it for the probabilistic view.');
+  await review('researcher', b.sicp, 5, 'Changes how you think about programs.');
+  await review('kabir', b.mos, 3, 'Good on concepts, a bit dated on examples.');
 
   // ---- wishlists and interests
-  await profile.setWishlist(user.aarav.id, id('Designing Data-Intensive Applications|Martin Kleppmann'), true);
-  await profile.setWishlist(user.aarav.id, id('Deep Learning|Ian Goodfellow'), true);
-  await profile.setWishlist(user.diya.id, id('The Argumentative Indian|Amartya Sen'), true);
+  await profile.setWishlist(user.aarav.id, b.dbconcepts.bookId, true);
+  await profile.setWishlist(user.aarav.id, b.deep.bookId, true);
+  await profile.setWishlist(user.diya.id, b.katz.bookId, true);
   const subjectId = async (name) => (await query('SELECT id FROM subject WHERE name = $1', [name])).rows[0].id;
-  await profile.setInterests(user.aarav.id, [await subjectId('Algorithms'), await subjectId('Databases')]);
-  await profile.setInterests(user.meera.id, [await subjectId('History')]);
+  await profile.setInterests(user.aarav.id, [await subjectId('Programming and Software Engineering'), await subjectId('Databases and Data')]);
+  await profile.setInterests(user.meera.id, [await subjectId('Artificial Intelligence and Machine Learning')]);
 
-  say(`seeded ${USERS.length} users, ${ordered.length} books (${ordered.length + 1} editions), ${history} past loans, 5 current loans, 3 active holds, 8 reading lists`);
+  say(`seeded ${USERS.length} users, ${holdings.books} books / ${holdings.editions} editions / ${holdings.copies} copies from the holdings register, ${history} past loans, active loans, holds, 9 reading lists, discussions and reviews`);
   say(`sign in as any of: ${USERS.map(([l]) => email(l)).join(', ')}`);
   say(`password for every sample account: ${password}`);
-  return { user, book, clrs4 };
+  return { user, book: b };
 }
 
 export async function resetData() {
   await query(
     `TRUNCATE audit_log, notification, user_interest, wishlist_item, list_activity, list_bookmark, list_contributor,
-              list_entry, reading_list, hold, loan, copy, edition, book_subject, book_author, book, subject, author, users
+              list_message, review, app_session, list_entry, reading_list, hold, loan, copy, cover_image, edition,
+              book_subject, book_author, book, subject, author, users
      RESTART IDENTITY CASCADE`,
   );
 }

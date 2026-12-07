@@ -6,6 +6,7 @@ import { query, withTx } from '../db.js';
 import { AppError, badRequest, cleanString, conflict, log, notFound } from '../http.js';
 import { coverUrl, sniffImageType, storage } from '../aws/storage.js';
 import { lockEdition, promoteNext } from './holds.js';
+import { reviewSummary } from './reviews.js';
 
 // ------------------------------------------------------------------ helpers
 
@@ -60,7 +61,7 @@ async function audit(client, actorId, action, entity, entityId, detail = {}) {
   );
 }
 
-async function setBookAuthors(client, bookId, names) {
+export async function setBookAuthors(client, bookId, names) {
   await client.query('DELETE FROM book_author WHERE book_id = $1', [bookId]);
   for (const [i, name] of names.entries()) {
     const { rows } = await client.query(
@@ -71,7 +72,7 @@ async function setBookAuthors(client, bookId, names) {
   }
 }
 
-async function setBookSubjects(client, bookId, names) {
+export async function setBookSubjects(client, bookId, names) {
   await client.query('DELETE FROM book_subject WHERE book_id = $1', [bookId]);
   for (const name of names) {
     const { rows } = await client.query(
@@ -84,15 +85,19 @@ async function setBookSubjects(client, bookId, names) {
 
 // Rebuilds the full-text document and completeness flag of every edition of a
 // book. Called in the same transaction as any edit, so search never lags.
-async function refreshEditions(client, bookId) {
+export async function refreshEditions(client, bookId) {
   await client.query(
     `UPDATE edition e SET
         search_doc = setweight(to_tsvector('english', b.title), 'A')
           || setweight(to_tsvector('english', COALESCE(
                (SELECT string_agg(a.name, ' ') FROM book_author ba JOIN author a ON a.id = ba.author_id WHERE ba.book_id = b.id), '')), 'B'),
+        -- Complete = an author, something that identifies the edition (ISBN,
+        -- publisher or shelf call number) and a year. A shelved holding with a
+        -- call number counts as dated by its accession record, because the
+        -- library's own holdings list has no publication years.
         record_status = CASE
-          WHEN e.pub_year IS NOT NULL
-           AND (e.isbn IS NOT NULL OR COALESCE(btrim(e.publisher), '') <> '')
+          WHEN (e.pub_year IS NOT NULL OR COALESCE(btrim(e.call_number), '') <> '')
+           AND (e.isbn IS NOT NULL OR COALESCE(btrim(e.publisher), '') <> '' OR COALESCE(btrim(e.call_number), '') <> '')
            AND EXISTS (SELECT 1 FROM book_author ba WHERE ba.book_id = b.id)
           THEN 'ACTIVE' ELSE 'NEEDS_REVIEW' END
        FROM book b
@@ -109,7 +114,8 @@ async function nextBarcode(client, editionId) {
 // Columns shared by search results and book pages. Availability is always
 // derived from copy rows at read time; there is no stored counter to drift.
 const EDITION_COLUMNS = `
-  e.id, e.book_id, b.title, e.isbn, e.publisher, e.pub_year, e.cover_key, e.record_status,
+  e.id, e.book_id, b.title, e.isbn, e.publisher, e.pub_year, e.call_number, e.record_status,
+  (SELECT ci.object_key FROM cover_image ci WHERE ci.id = e.cover_image_id) AS cover_key,
   (SELECT COALESCE(json_agg(a.name ORDER BY ba.position), '[]'::json)
      FROM book_author ba JOIN author a ON a.id = ba.author_id WHERE ba.book_id = b.id) AS authors,
   (SELECT COALESCE(json_agg(s.name ORDER BY s.name), '[]'::json)
@@ -232,7 +238,7 @@ export async function getBook(bookId, user) {
   if (staff) {
     // Librarians also see individual copies and who has them.
     const copies = (await query(
-      `SELECT c.id, c.edition_id, c.barcode, c.status, c.removed_at,
+      `SELECT c.id, c.edition_id, c.barcode, c.status, c.removed_at, c.accessioned_on,
               (SELECT u.email FROM loan l JOIN users u ON u.id = l.user_id WHERE l.copy_id = c.id AND l.returned_at IS NULL) AS borrower_email,
               (SELECT u.email FROM hold h JOIN users u ON u.id = h.user_id WHERE h.reserved_copy_id = c.id AND h.status = 'READY') AS reserved_for_email
          FROM copy c JOIN edition e ON e.id = c.edition_id
@@ -244,6 +250,8 @@ export async function getBook(bookId, user) {
 
   const first = editions[0];
   const wish = await query('SELECT 1 FROM wishlist_item WHERE user_id = $1 AND book_id = $2', [user.id, bookId]);
+  // "Holds used: 3 of 5" next to the hold button (A5 9.1, observation 2).
+  const holdsUsed = (await query(`SELECT count(*) AS n FROM hold WHERE user_id = $1 AND status IN ('WAITING', 'READY')`, [user.id])).rows[0].n;
   return {
     id: book.id,
     title: book.title,
@@ -253,6 +261,10 @@ export async function getBook(bookId, user) {
     subjects: first?.subjects ?? (await bookNames(bookId)).subjects,
     editions,
     on_wishlist: wish.rowCount > 0,
+    holds_used: holdsUsed,
+    hold_limit: config.holdLimit,
+    loan_days: (await query('SELECT loan_days FROM loan_policy WHERE role = $1', [user.role])).rows[0]?.loan_days ?? config.defaultLoanDays,
+    reviews: await reviewSummary(bookId),
   };
 }
 
@@ -284,9 +296,10 @@ function validateEditionFields(input, fields) {
   const isbn = normaliseIsbn(input.isbn);
   const publisher = cleanString(input.publisher, { max: 200 }) || null;
   const pubYear = parseYear(input.pub_year, 'pub_year');
-  if (pubYear == null) fields.pub_year = 'Publication year is required.';
-  if (!isbn && !publisher) fields.isbn = 'Give an ISBN, or a publisher if the book has no ISBN.';
-  return { isbn, publisher, pubYear };
+  const callNumber = cleanString(input.call_number, { max: 60 }) || null;
+  if (pubYear == null && !callNumber) fields.pub_year = 'Publication year is required (or a shelf call number).';
+  if (!isbn && !publisher && !callNumber) fields.isbn = 'Give an ISBN, a publisher or a shelf call number.';
+  return { isbn, publisher, pubYear, callNumber };
 }
 
 async function assertIsbnFree(client, isbn, exceptEditionId = null) {
@@ -305,10 +318,10 @@ async function assertIsbnFree(client, isbn, exceptEditionId = null) {
   }
 }
 
-async function insertEdition(client, bookId, { isbn, publisher, pubYear }, copies) {
+async function insertEdition(client, bookId, { isbn, publisher, pubYear, callNumber = null }, copies) {
   const edition = (await client.query(
-    'INSERT INTO edition (book_id, isbn, publisher, pub_year) VALUES ($1, $2, $3, $4) RETURNING id',
-    [bookId, isbn, publisher, pubYear],
+    'INSERT INTO edition (book_id, isbn, publisher, pub_year, call_number) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+    [bookId, isbn, publisher, pubYear, callNumber],
   )).rows[0];
   for (let i = 0; i < copies; i += 1) {
     await client.query('INSERT INTO copy (edition_id, barcode) VALUES ($1, $2)', [edition.id, await nextBarcode(client, edition.id)]);
@@ -414,7 +427,7 @@ export async function updateBook(actor, bookId, input) {
 export async function updateEdition(actor, editionId, input) {
   return withTx(async (client) => {
     const edition = (await client.query(
-      'SELECT id, book_id, isbn, publisher, pub_year FROM edition WHERE id = $1 AND removed_at IS NULL FOR UPDATE',
+      'SELECT id, book_id, isbn, publisher, pub_year, call_number FROM edition WHERE id = $1 AND removed_at IS NULL FOR UPDATE',
       [editionId],
     )).rows[0];
     if (!edition) throw notFound('That edition does not exist.');
@@ -424,11 +437,12 @@ export async function updateEdition(actor, editionId, input) {
       isbn: input.isbn === undefined ? edition.isbn : input.isbn,
       publisher: input.publisher === undefined ? edition.publisher : input.publisher,
       pub_year: input.pub_year === undefined ? edition.pub_year : input.pub_year,
+      call_number: input.call_number === undefined ? edition.call_number : input.call_number,
     }, fields);
     if (Object.keys(fields).length) throw badRequest('Some details are missing or invalid.', fields);
     await assertIsbnFree(client, ed.isbn, editionId);
 
-    await client.query('UPDATE edition SET isbn = $2, publisher = $3, pub_year = $4 WHERE id = $1', [editionId, ed.isbn, ed.publisher, ed.pubYear]);
+    await client.query('UPDATE edition SET isbn = $2, publisher = $3, pub_year = $4, call_number = $5 WHERE id = $1', [editionId, ed.isbn, ed.publisher, ed.pubYear, ed.callNumber]);
     await refreshEditions(client, edition.book_id);
     await audit(client, actor.id, 'edition.update', 'edition', editionId, {
       before: { isbn: edition.isbn, publisher: edition.publisher, pub_year: edition.pub_year },
@@ -501,8 +515,8 @@ export async function removeCopy(actor, copyId) {
 // ------------------------------------------------------------------- covers
 // Q12 upload flow: (1) server validates and issues a short-lived signed URL
 // under pending/, (2) the browser uploads directly to object storage, (3) the
-// server verifies the object, copies it to covers/ and only then writes
-// cover_key. Object first, reference last: a failure in between leaves an
+// server verifies the object, copies it to covers/ and only then writes the
+// cover_image row (A5 S7). Object first, reference last: a failure in between leaves an
 // unused object (cleaned by the bucket lifecycle rule), never a dangling row.
 
 const COVER_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png' };
@@ -523,7 +537,7 @@ export async function createCoverUpload(editionId, input) {
   return { pending_key: pendingKey, upload };
 }
 
-async function saveCover(actor, editionId, { pendingKey, buffer, source, licence }) {
+export async function saveCover(actor, editionId, { pendingKey, buffer, source, licence }) {
   const store = storage();
   let info;
   if (buffer) {
@@ -538,20 +552,33 @@ async function saveCover(actor, editionId, { pendingKey, buffer, source, licence
     if (pendingKey) await store.remove(pendingKey).catch(() => {});
     throw badRequest('The file is not a JPEG or PNG image of 2 MB or less.', { cover: 'Must be a JPEG or PNG image of 2 MB or less.' });
   }
+  // A5 6.6 step 3: hash the bytes that were actually stored.
+  const bytes = buffer ?? await store.read(pendingKey);
+  const sha = crypto.createHash('sha256').update(bytes).digest('hex');
 
-  const coverKey = `covers/${editionId}/${crypto.randomUUID()}.${type.ext}`;
+  const imageId = crypto.randomUUID();
+  const coverKey = `covers/${editionId}/${imageId}.${type.ext}`;
   if (buffer) await store.put(coverKey, buffer, type.contentType);
   else await store.copy(pendingKey, coverKey, type.contentType);
 
+  // Object first, reference last (A4 Q12): the cover_image row and the
+  // edition pointer are written only after the object exists.
   const previous = await withTx(async (client) => {
-    const edition = (await client.query('SELECT cover_key FROM edition WHERE id = $1 AND removed_at IS NULL FOR UPDATE', [editionId])).rows[0];
+    const edition = (await client.query(
+      `SELECT e.cover_image_id, ci.object_key FROM edition e LEFT JOIN cover_image ci ON ci.id = e.cover_image_id
+        WHERE e.id = $1 AND e.removed_at IS NULL FOR UPDATE OF e`,
+      [editionId],
+    )).rows[0];
     if (!edition) throw notFound('That edition does not exist.');
     await client.query(
-      'UPDATE edition SET cover_key = $2, cover_type = $3, cover_size = $4, cover_source = $5, cover_licence = $6 WHERE id = $1',
-      [editionId, coverKey, type.contentType, info.size, source, licence],
+      `INSERT INTO cover_image (id, edition_id, object_key, content_type, size_bytes, content_sha256, source, licence, uploaded_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [imageId, editionId, coverKey, type.contentType, info.size, sha, source, licence, actor?.id ?? null],
     );
-    await audit(client, actor.id, 'edition.cover', 'edition', editionId, { cover_key: coverKey, size: info.size, source });
-    return edition.cover_key;
+    await client.query('UPDATE edition SET cover_image_id = $2 WHERE id = $1', [editionId, imageId]);
+    if (edition.cover_image_id) await client.query('DELETE FROM cover_image WHERE id = $1', [edition.cover_image_id]);
+    await audit(client, actor?.id ?? null, 'edition.cover', 'edition', editionId, { cover_key: coverKey, size: info.size, sha256: sha, source });
+    return edition.object_key;
   });
 
   // Best-effort clean-up; the lifecycle rule covers anything missed here.
@@ -605,18 +632,22 @@ export async function importFromOpenLibrary(actor, input) {
     return { book_id: book.id, edition_id: editionId, record_status: status };
   });
 
-  // ER6: a cover problem never blocks the record; it just keeps the placeholder.
-  let cover = 'none';
-  try {
-    const res = await fetch(`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`, { signal: AbortSignal.timeout(8000) });
-    if (res.ok) {
-      const buffer = Buffer.from(await res.arrayBuffer());
-      await saveCover(actor, created.edition_id, { buffer, source: 'covers.openlibrary.org', licence: 'See Open Library cover terms' });
-      cover = 'saved';
-    }
-  } catch (err) {
-    log('warn', 'cover import failed; placeholder kept', { isbn, err: err.message });
-    cover = 'failed';
-  }
+  const cover = await fetchOpenLibraryCover(actor, created.edition_id, isbn);
   return { ...created, title, cover };
 }
+
+// ER6: a cover problem never blocks the record; it just keeps the placeholder.
+// Returns 'saved', 'none' (Open Library has no cover) or 'failed'.
+export async function fetchOpenLibraryCover(actor, editionId, isbn, { fetchImpl = fetch } = {}) {
+  try {
+    const res = await fetchImpl(`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`, { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return 'none';
+    const buffer = Buffer.from(await res.arrayBuffer());
+    await saveCover(actor, editionId, { buffer, source: 'covers.openlibrary.org', licence: 'See Open Library cover terms' });
+    return 'saved';
+  } catch (err) {
+    log('warn', 'cover import failed; placeholder kept', { isbn, err: err.message });
+    return 'failed';
+  }
+}
+

@@ -9,6 +9,8 @@ const DEV_SESSION_SECRET = 'dev-only-secret-change-me';
 export const config = {
   env: env.NODE_ENV || 'development',
   port: Number(env.PORT || 3000),
+  // Set HOST=127.0.0.1 when a reverse proxy on the same machine (nginx) fronts the app.
+  host: env.HOST || undefined,
 
   // AWS-INTEGRATION [1: Amazon RDS for PostgreSQL]
   // Locally this points at the docker-compose Postgres. On AWS it must be the
@@ -21,6 +23,8 @@ export const config = {
 
   sessionSecret: env.SESSION_SECRET || DEV_SESSION_SECRET,
   sessionHours: 12,
+  // Set SECURE_COOKIES=false only for a production run that is served over plain HTTP.
+  secureCookies: env.SECURE_COOKIES !== 'false',
   emailDomain: (env.ALLOWED_EMAIL_DOMAIN || 'ashoka.edu.in').toLowerCase(),
 
   // 'local' | 's3'   -> src/aws/storage.js
@@ -31,6 +35,10 @@ export const config = {
   // 'inprocess' | 'external' -> src/jobs/index.js
   jobsDriver: env.JOBS_DRIVER || 'inprocess',
   jobsToken: env.JOBS_TOKEN || '',
+
+  // Google Books API key (optional): fills in missing years, publishers,
+  // descriptions and authors by ISBN. Free; about 1,000 lookups a day by default.
+  googleBooksKey: env.GOOGLE_BOOKS_API_KEY || '',
 
   aws: {
     region: env.AWS_REGION || 'ap-south-1',
@@ -49,9 +57,12 @@ export const config = {
   holdLimit: 5,
   pickupHours: 48,
   defaultLoanDays: 14,
-  maxRenewals: 1,
   coverMaxBytes: 2 * 1024 * 1024,
   maxEmailAttempts: 5,
+  // Discussion rooms on public reading lists.
+  chatMaxLength: 1000,
+  chatBurst: 5, // at most this many messages per user per list...
+  chatBurstSeconds: 30, // ...within this many seconds
 };
 
 // Called once at start-up, before the database pool is created.

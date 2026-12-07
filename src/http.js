@@ -10,7 +10,8 @@ export class AppError extends Error {
 }
 
 // fields: { fieldName: 'message' } so the client can show field-specific errors.
-export const badRequest = (message, fields) => new AppError(400, 'validation_error', message, fields ? { fields } : {});
+// A5 section 4.2: validation failures (and ER1 registration, ER6) answer 422.
+export const badRequest = (message, fields) => new AppError(422, 'validation_error', message, fields ? { fields } : {});
 export const unauthorized = (message = 'Please sign in.') => new AppError(401, 'unauthorized', message);
 export const forbidden = (message = 'You do not have permission to do that.') => new AppError(403, 'forbidden', message);
 export const notFound = (message = 'Not found.') => new AppError(404, 'not_found', message);

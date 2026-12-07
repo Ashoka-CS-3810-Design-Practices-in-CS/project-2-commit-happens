@@ -1,7 +1,7 @@
 {
-  "name": "ashoka-library",
+  "name": "ashoka-catalogiq",
   "version": "1.0.0",
-  "description": "Ashoka's Library Management and Book Discovery System (Project 4)",
+  "description": "Ashoka CatalogIQ: Ashoka's Library Management and Book Discovery System (Project 4)",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,6 +12,8 @@
     "db:down": "docker compose down",
     "migrate": "node --env-file-if-exists=.env src/migrate.js",
     "seed": "node --env-file-if-exists=.env src/seed.js",
+    "import:holdings": "node --env-file-if-exists=.env src/import/holdings.js",
+    "enrich:google": "node --env-file-if-exists=.env src/services/enrich.js",
     "start": "node --env-file-if-exists=.env src/server.js",
     "dev": "node --env-file-if-exists=.env --watch src/server.js",
     "jobs": "node --env-file-if-exists=.env src/jobs/run.js",
